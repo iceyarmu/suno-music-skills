@@ -1,0 +1,294 @@
+# Suno MCP: Setup, Costs, and API Mapping
+
+Suno runs an official remote MCP server at `https://api.suno.com/mcp`, available on every Suno plan. Songs use your plan's song credits; Visuals require a paid plan and Visuals credits. When connected, your AI client can generate, inspect, edit, extend, check, download, and organize tracks directly. When it is not connected (or for features the server does not expose), fall back to `suno.com` — and for moving clips to trash, restoring, or permanently deleting clips (which the official MCP server does not provide), use [suno-music.py](../../scripts/suno-music.py).
+
+> **Related workflows**: [suno-mcp-workflow.md](../workflows/suno-mcp-workflow.md), [suno-prompting.md](../workflows/suno-prompting.md)
+> **Related docs**: [models.md](models.md), [creative-sliders.md](creative-sliders.md), [tips-and-tricks.md](tips-and-tricks.md), [workspace-management.md](workspace-management.md)
+
+Everything marked *measured* was tested on a Premier account. Suno still adds tools and changes arguments — always treat the live MCP tool schemas as the authority over this document.
+
+---
+
+## Setup
+
+This repository does **not** ship a `.mcp.json` or local MCP server; configure Suno's official remote HTTP MCP server directly in your client and complete OAuth sign-in:
+
+- **Claude Code**:
+  ```bash
+  claude mcp add --transport http suno https://api.suno.com/mcp
+  ```
+  Add `--scope user` to enable it across all projects. Then run `/mcp` inside a session and sign in to your Suno account.
+- **Codex**:
+  ```bash
+  codex mcp add suno --url https://api.suno.com/mcp
+  ```
+  Run `codex mcp login suno` (or complete OAuth sign-in in your Codex MCP settings) and verify with `codex mcp list`.
+- **Antigravity / Gemini**:
+  Add a remote HTTP MCP server named `suno` pointing to `https://api.suno.com/mcp` in your MCP settings and complete the Suno OAuth sign-in flow when prompted.
+- **Other clients**: See Suno's [connection guide](https://help.suno.com/en/articles/14551425).
+
+Naming the server `suno` exposes tools under the `mcp__suno__*` prefix in most clients, though users may choose another server alias.
+
+---
+
+## Preflight
+
+Before invoking Suno MCP tools in a session:
+
+1. **Discover live tools**: Search for `audio-create`, `audio-wait`, and `account-usage` on any connected MCP server. Do not hardcode the `mcp__suno__` prefix — the user may have named the server differently.
+2. **Not found** → The server is not configured. Provide the client setup guide above and offer the manual `suno.com` fallback.
+3. **Authentication error** → Ask the user to re-authenticate via their client's MCP OAuth login flow (e.g., `/mcp` in Claude Code or `codex mcp login suno` in Codex).
+4. **Read the account once** with `account-usage`: capture `allowed_models`, `features`, `suno_account.credits_remaining`, `suno_account.download_credits_remaining`, `suno_account.visuals_credits_remaining`, and `suno_account.plan.name`.
+5. **Trust the live tool schema**: Send only arguments listed by the tool today. If a call fails for an unknown argument, drop that argument, inform the user, and retry once. **Exception**: never drop `dry_run` on a Visuals tool — doing so would spend credits unpriced.
+6. **Tool list refresh**: Sessions snapshot MCP tools at startup. Before assuming a newer Suno tool is missing, reconnect or restart the session.
+
+---
+
+## What Things Cost
+
+Suno maintains three separate balances: **song credits**, **download credits** (Free: 7 lifetime; Pro: 20/month; Premier: 60/month), and **Visuals credits** (purchased separately for images and video). `account-usage` reports them as `suno_account.credits_remaining`, `download_credits_remaining`, and `visuals_credits_remaining`.
+
+| Action | Song credits | Download credits |
+|---|---|---|
+| `audio-create` — one call makes **two** songs | 10 *(measured)* | 0 |
+| `audio-create` with Max Mode | 2× usual (20 on suno.com) | 0 |
+| `audio-create` editing a take (`reference_audio_ids`) — two edited takes | 10 *(measured)* | 0 |
+| `audio-create` making an instrumental version of a take — two takes | 10 *(measured)* | 0 |
+| `audio-create` in a saved Voice (`voice_id`) — two songs | 10 *(measured)* | 0 |
+| `audio-create` playing a MIDI score (`midi_upload_id`) — two songs | 10 *(measured)* | 0 |
+| `audio-covers-create` — two covers | 10 *(measured)* | 0 |
+| `audio-extensions-create` — two continuations | 10 *(measured)* | 0 |
+| `audio-full-song` — joining a continuation to what came before | 0 *(measured)* | 0 |
+| `speech-create` — two spoken clips | 10 *(measured)* | 0 |
+| `sounds-create` — two sounds of about 20 seconds | 2 *(measured)* | 0 |
+| `midi-upload-create`, `midi-upload-complete`, `voices-list` | 0 *(measured)* | 0 |
+| `audio-midi` of a stem made with Get Stems (or already transcribed) | 0 *(measured)* | 0 |
+| `audio-midi` of a full song (requires plan with Studio) | 10 | 0 |
+| `audio-stems-create`, `twelve` (two takes of 12 stems) | 50 *(measured)* | 0 |
+| `audio-stems-create`, `two` (vocals + instrumental) | 10 | 0 |
+| Listen on the song's `suno.com` page or embed player | 0 | 0 |
+| First `audio-download` of a song (MP3 or WAV) | 0 | 1 *(measured)* |
+| Any later download of that same song (either format) | 0 | 0 *(measured)* |
+| Downloading stems of a song that has already been downloaded | 0 | 0 *(measured)* |
+| Downloading a WAV inside Suno Studio (Premier) | 0 | 0 *(measured once)* |
+| `workspaces-create`, `workspaces-update-clips`, `workspaces-list` | 0 *(measured)* | 0 *(measured)* |
+| `audio-listen` question, `audio-lyrics-alignment`, `audio-analysis` | 0 *(measured)* | 0 *(measured)* |
+| `audio-like`, `audio-unlike` | 0 *(measured)* | 0 *(measured)* |
+| `playlists-create`, `playlists-add-clips`, `playlists-list-clips` | 0 *(measured)* | 0 *(measured)* |
+
+A `duration` of 60 seconds costs the same 10 credits as an open-ended song. Downloading a take locally for playback spends a download credit on its first download; auditioning on `suno.com` in the browser is free.
+
+---
+
+## Request Mapping
+
+Choose the Suno MCP tool by generation kind:
+
+| Kind | When | Tool |
+|---|---|---|
+| `song` | Standard original song or instrumental | `audio-create` |
+| `cover` | Remixing/covering an existing `https://suno.com/song/<id>` | `audio-covers-create` |
+| `speech` | Spoken-word script | `speech-create` |
+| `midi` | Generating an instrumental from an uploaded MIDI score (`midi_upload_id`) | `audio-create` |
+
+### Standard Song (`audio-create`)
+
+| Concept | MCP Argument | Notes |
+|---|---|---|
+| Title | `title` | ≤ 256 characters |
+| Lyrics Box | `lyrics` | ≤ 5000 chars. For instrumentals, tags-only lyrics are accepted and not sung *(measured)* |
+| Style Box | `style` | ≤ 1000 chars. Used verbatim when Variety is `0` (`Off`). `metadata.style` echoes what was sent; check `metadata.controls.variety` to confirm Variety |
+| Exclude Styles | `negative_style` | ≤ 1000 chars. Pass bare elements (`drums`), never `no drums`. Omit when none |
+| Instrumental | `instrumental` | `true` / `false` |
+| Model | `model` | `v6.1`, `v6.1-wild`, `v6`, `v6-wild`, `v6-mini` (Custom Models are web-only) |
+| Max Mode | `max_mode` | `true` only when requested/confirmed by user; omit when Off |
+| Vocal Gender | `vocal_gender` | `male` or `female`; omit for instrumentals or when using `voice_id` |
+| Duration | `duration` | Seconds, `15`–`360` (hard cap). Omit for `Auto` |
+| Weirdness / Style Influence | `controls.weirdness` / `controls.style_influence` | Float `0.00`–`1.00` (convert 0–100 UI scale by dividing by 100) |
+| Variety | `controls.variety` | Integer `0` (Off), `1` (Normal), `2` (High), `3` (Extra), `4` (Max). Always send `0` for engineered Style Boxes so Suno does not apply a model default that rewrites your prompt |
+| Workspace | `workspace_id` | Optional workspace UUID to file the generated clips automatically |
+| Idempotency | `idempotency_key` | Unique key per user-approved request; reuse on timeout retry |
+
+**Feature grants**: Sliders (`controls.weirdness`, `controls.style_influence`, `controls.audio_influence`), `negative_style`, and `vocal_gender` require `controls.advanced` in `account-usage.features`. `controls.variety` does not. If `controls.advanced` is absent on the user's plan, drop those arguments and inform the user before submitting.
+
+Do **not** use third-party reseller parameter names (`prompt`, `vocalGender`, `negativeTags`, `styleWeight`, `weirdnessConstraint`) or uppercase model IDs (`V6`, `V6_WILD`, `V6_MINI`).
+
+### Covers and Voices
+
+| Concept | MCP Argument | Notes |
+|---|---|---|
+| Source song | `id` on `audio-covers-create` | Clip ID from `https://suno.com/song/<id>` (share links `suno.com/s/...` have no clip ID and must be resolved first; non-Suno audio must be uploaded on `suno.com`) |
+| New style | `style` | Target style for the cover |
+| Lyrics | `lyrics` | What gets sung. Omitting `lyrics` on a cover produces an instrumental |
+| Audio Influence | `controls.audio_influence` | `0.00`–`1.00` likeness to the source (cover) or Voice (song). Only send with cover or Voice |
+| Saved Voice | `voice_id` | Look up via `voices-list(query)` (own Voices first, then `collection: "loved"`). Do not send `vocal_gender` alongside `voice_id`, and do not attach a Voice to an instrumental track |
+
+`audio-covers-create` has no `instrumental` or `vocal_gender` arguments; model, `max_mode`, `duration`, `negative_style`, `controls`, and `workspace_id` carry over.
+
+**Making a new Voice**: `voices-start` (no arguments) returns a `suno.com` URL where the user records and verifies their Voice. Never ask the user for raw voice recordings or audio files; only invoke `voices-start` when the user asks to create a Voice.
+
+*Measured*: A cover of a 52-second take made two covers of 62 and 65 seconds for 10 credits (`metadata.cover_audio_id`). At Audio Influence `0.70`, the cover kept the source's ~95 BPM tempo even when the new style asked for 80 BPM — lower Audio Influence when changing tempo. A song with `voice_id` cost 10 credits (`metadata.voice_id`).
+
+### Spoken Word (`speech-create`)
+
+| Concept | MCP Argument | Notes |
+|---|---|---|
+| Script | `script` | Spoken word for word (strip section tags and bracketed cues; keep blank lines between paragraphs). ≤ 5000 chars |
+| Delivery / Bed Style | `style` | Delivery tags (e.g., `"calm narrator, warm, close microphone"`) plus music-bed style if backing music is on |
+| Backing Music | `backing_music` | `true` / `false` (default off) |
+| Voice / Gender / Duration / Exclusions | `voice_id`, `vocal_gender`, `duration`, `negative_style` | Same rules as `audio-create` |
+
+`speech-create` takes no `model`, `max_mode`, or `controls`.
+
+*Measured*: One call made two clips for 10 credits (20s and 50s from the same 4-sentence script) because Suno reworded the delivery tags differently for each take — always audition both.
+
+### MIDI Score (`audio-create` with `midi_upload_id`)
+
+1. Validate the `.mid` file (valid MIDI header, ≤ 256 KB).
+2. Upload (free): call `midi-upload-create` → receive `{midi_upload_id, upload_url, upload_fields, max_bytes}` → POST multipart form to `upload_url` with all `upload_fields` first (`--form-string`) and `file=@<path>` last (HTTP `204` = success) → call `midi-upload-complete(id)`. Never print upload URLs/fields back to the user.
+3. Call `audio-create` in simple mode with `midi_upload_id`, `description` (e.g., `"An instrumental that plays my melody, in this style: ..."`), `instrumental: true`, and `model: "v6.1-wild"` (MIDI plays on `v6.1-wild`, `v6-wild`, or `v6.1` only). No `lyrics`, `style`, `negative_style`, `max_mode`, or `controls` are sent.
+4. For a vocal song, treat the MIDI takes as instrumental sketches, then run `audio-covers-create` over the chosen sketch with your full Style Box and Lyrics Box.
+
+---
+
+## Tool Notes
+
+**Generation**
+- `audio-create` returns `{"clip_ids": [a, b], "id": a, "status": "submitted"}`. One call always produces two takes.
+- Poll with `audio-wait(ids: [...], until: "complete")`. It returns after ~50 seconds even if still pending; call again until complete (typically 1–3 minutes).
+- Always pass an `idempotency_key` and reuse it on a timeout retry to avoid double charges.
+- `audio-wait` and `audio-retrieve` return `song_url` (`https://suno.com/song/<id>`), not a direct audio download link, plus generation metadata (`metadata.model`, `negative_style`, `max_mode`, `controls`, `duration`, `lyrics`).
+
+**Downloads**
+- Call `audio-download(id, format: "wav" | "mp3")` **without** `confirm` first. If it returns `status: "requires_credit"`, inform the user of the 1 download credit cost and balance, wait for approval, then call again with `confirm: true`.
+- `status: "processing"` → poll `audio-download` again.
+- Space download calls ~2 seconds apart; bursts trigger `rate_limited` with `retry_after_seconds`.
+- Download URLs expire in 1 hour. WAV is 16-bit / 48 kHz stereo; MP3 is ~184 kbps.
+
+**Stems**
+- `audio-stems-create(id, mode: "twelve" | "two", idempotency_key)` returns `{"id": "stemgrp_...", "status": "pending", "stems": [...]}`. Poll `audio-stems-retrieve(id, group_id)` every ~20 seconds until no longer `pending` (~1.5 minutes).
+- `twelve` returns 12 parts (`vocals`, `backing_vocals`, `drums`, `bass`, `guitar`, `keyboard`, `percussion`, `strings`, `synth`, `fx`, `brass`, `woodwinds`), each as `take: 1` and `take: 2` (24 stem clips total). Download one take only — take 1 and take 2 are separate renderings and do not sum together.
+- Stems land as individual clips in your library and are not auto-filed into a workspace; file all 24 with `workspaces-update-clips`.
+
+**Workspaces**
+- Pass `workspace_id` on `audio-create` / `audio-covers-create` / `audio-extensions-create` to file takes at creation.
+- Use `workspaces-create`, `workspaces-list(query)`, and `workspaces-update-clips(id, add, remove)` (up to 50 clip IDs per call; a clip belongs to at most one workspace). All workspace calls are free. See [workspace-management.md](workspace-management.md).
+
+**Likes**
+- `audio-like(id)` marks a keeper under Liked Songs; `audio-unlike(id)` clears a previous keeper's like.
+- Never send `dislike: true` automatically: it alters the user's taste profile and **does not delete or trash a song** *(measured)*.
+
+**Playlists & Publishing**
+- `playlists-create`, `playlists-add-clips` (up to 100 IDs/call, preserves order), `playlists-list-clips` are free. Visibility is fixed at creation; no tool renames or deletes a playlist.
+- `audio-settings(visibility: "public")` publishes a clip (limit: 100/day). Never publish unless the user explicitly asks.
+
+**Other MCP tools available**
+- Library & metadata: `library-list`, `library-search`, `library-liked`, `audio-edit` (title/lyrics/caption metadata on `suno.com`), `audio-upload-create`, `audio-lyrics-alignment`, `audio-analysis`.
+
+**Not offered by the official Suno MCP server**
+- **Deleting, trashing, or restoring clips**: Not exposed by `https://api.suno.com/mcp`. Use [scripts/suno-music.py](../../scripts/suno-music.py) (`--trash`, `--restore`, `--delete`) with a browser-extracted `--token` or `--cookie` / `--cookie-file` (only on explicit user instruction).
+- **Deleting/renaming workspaces or playlists**: Do on `suno.com`.
+- **Custom Models**: Web UI (`suno.com`) only.
+
+---
+
+## Editing & Extending Takes
+
+### Editing a Take (`audio-create` with `reference_audio_ids`)
+
+Fixes a specific word, line, time range, or instrument while keeping the rest of the take's audio (10 song credits, 2 edited takes):
+
+- Pass **only** `reference_audio_ids: [<clip_id>]`, `description` (naming the song by title, e.g., `"In Paper Boats, change \"...\" to \"...\"."`), optional `model`, `workspace_id`, and `idempotency_key`.
+- Do **not** pass `duration`, `instrumental`, `vocal_gender` (causes full regeneration), `lyrics`, or `style` (rejected alongside `description`), and never put a clip ID or URL inside `description`.
+- Beyond ~5 changed places, Suno re-sings the entire song as a cover — regenerate instead.
+
+**Instrumental version**: Same call with `description: "In <Title>, remove all the vocals to make an instrumental version. Keep everything else as it is."` *(Measured: 10 credits, 2 takes matching exact source length with no voice.)* Do **not** use this for a cappella (unreliable); use the `vocals` stem from `audio-stems-create` instead.
+
+### Extending a Take (`audio-extensions-create` + `audio-full-song`)
+
+Keeps a take up to `continue_at` (seconds, ideally at the end of a sung line) and generates what follows (10 song credits, 2 continuations):
+
+- Pass `id`, `continue_at`, `lyrics` (from the continuation section onward), `style`, `negative_style`, `model`, `max_mode`, `controls`, `voice_id` (if used), `workspace_id`, and `idempotency_key`. Do **not** pass `duration` (caps the ending) or `vocal_gender` (unsupported).
+- `audio-extensions-create` returns only the continuation segments. Call `audio-full-song(id: <continuation_id>)` (free) on each continuation to join it to the prefix into a complete song, then poll `audio-wait`.
+- Joined songs are not automatically filed in the workspace — file them with `workspaces-update-clips`.
+- Note: A joined song's `metadata.lyrics` concatenates the full source lyrics + continuation lyrics (including cut lines), so describe future edits to joined takes in plain words rather than diffing `metadata.lyrics`.
+
+---
+
+## Sounds (`sounds-create`)
+
+Generates one-shots or seamless loops (~20 seconds, 2 clips for 2 song credits total; Pro/Premier required):
+
+- Arguments: `description` (≤ 500 chars; add `"no music"` for pure SFX/ambience), `loop` (`true`/`false`), optional `tempo`, `key`, `title`, and `idempotency_key`.
+- Only pass `tempo`/`key` for musical loops (drums, basslines, risers); omit for pure SFX or ambience so Suno doesn't add music.
+- `sounds-create` takes no `workspace_id`; file returned clips afterwards with `workspaces-update-clips`.
+- Audition both takes — one may include unintended melodic elements *(measured)*.
+
+---
+
+## Take Check (`audio-listen` + `audio-retrieve`)
+
+Free, advisory verification of a generated take against your intended lyrics, tempo, voice, exclusions, and settings (limits: 5 concurrent unanswered questions, 200/day):
+
+- Call `audio-listen(id, question)` (≤ 2000 chars per question; split long lyrics across multiple questions) and poll `audio-listen-wait(id)`.
+- Also call `audio-retrieve(id)` (free) to verify `metadata.duration`, `metadata.model`, `metadata.negative_style`, `metadata.max_mode`, and `metadata.controls`.
+- **Why `audio-listen` over `audio-lyrics-alignment`**: Measured tests showed `audio-lyrics-alignment` dropping sung lines while reporting `p_align: 1`, whereas `audio-listen` accurately flagged misheard words and tempo.
+- `audio-analysis` returns beat-by-beat data (too verbose for lyric checks, ideal for cutting music videos on bar lines).
+- Always treat flags as spots for the user to listen, never as an automated rejection or take selection.
+
+---
+
+## Visuals (Images, Lyric Video, Promo Clips, Music Video)
+
+Visuals require a paid plan and spend **Visuals credits** (separate from song credits).
+
+### Paid Visuals Tools (ALWAYS price with `dry_run: true` first)
+
+| Tool | Output | Measured / Listed Price |
+|---|---|---|
+| `image-create` | 2 images (`1:1`, `9:16`, or `16:9`) | Per generation: **1** (`image-1`, Fast), **25** (`image-2`, Standard), **50** (`image-4`, Max — Suno default!) |
+| `video-create` | 2 clips of 5–15s (optional `song_id` + `song_start_s` soundtrack) | Per second: **15** (`video-1`, Fast 480p) or **30** (`video-2`, Standard 720p — Suno default!) |
+| `sequence-generate` | Keyframes (`step: "keyframes"`) or clips (`step: "clips"`) for up to 8 shots/call | Same per-shot / per-billed-second prices (seconds round up per shot) |
+
+- Always specify `model` explicitly (`image-1` or `video-1` unless user asks for higher) — omitting `model` falls back to Suno's most expensive default.
+- Always run with `dry_run: true` first to get the exact credit quote and live `visuals_credits_remaining`, state the cost, and wait for user approval before running without `dry_run`.
+
+### Free Visuals Tools *(measured)*
+
+- `video-assemble` (stills + `lyrics: true` burns word-by-word synced lyrics onto an MP4), `sequence-create`, `sequence-update`, `sequence-export` (renders a free animatic from keyframes or final cut from clips).
+- `visuals-models`, `visuals-library`, `visuals-wait`, `visuals-show`, `visuals-download`, `sequence-get`, `sequence-list`, `characters-list`, `characters-save`, `visuals-upload-create`, `visuals-upload-complete`.
+
+### Visuals Guardrails
+
+- **Locked songs**: `visuals-download` returns `403 clip_not_unlocked` until the underlying song has been unlocked via `audio-download` (which may cost 1 download credit). Check unlock status with `audio-download` (without `confirm`) before rendering.
+- **Upload consent**: First image/video upload returns `403 upload_consent_required` until the user accepts Suno's upload rights notice on `suno.com`. Never bypass it.
+- **Moderation**: If a prompt is refused, you may offer one user-approved revision only to remove a named artist/character/person. Never reword prompts to bypass moderation. On `429 moderation_limited`, stop immediately.
+- **User agency**: Let the user choose the visual style, cast/on-screen singing, shots to turn into paid clips, and which takes to keep. Share `suno_url` / `editor_url` for review.
+
+---
+
+## Suno Studio (Premier)
+
+Suno Studio (`https://suno.com/studio?for_clip_id=<clip_id>&create_new=1`) is available on Premier plans:
+
+- Selecting the full waveform and clicking **Download .WAV** produces a 16-bit / 48 kHz stereo WAV without spending a monthly download credit *(measured once; per Suno's FAQ, Studio downloads are unlimited)*.
+- Note: A Studio export does **not** unlock the clip for MCP `audio-download`, stems, or `visuals-download` — those still require 1 download credit if not yet unlocked.
+
+---
+
+## Manual Web Fallback
+
+When Suno MCP is not connected, not authenticated, lacks a feature, or the track needs a Custom Model:
+
+1. Present clean, copy-ready **Title**, **Style Box**, **Exclude Styles**, **Lyrics Box**, and **Generation Settings** (`Model`, `Variety: Off`, `Max Mode`, sliders, `Duration`).
+2. Direct the user to paste them into `suno.com` (Custom / Advanced Mode).
+3. If the user later wants to trash, restore, or permanently delete generated clips, run [scripts/suno-music.py](../../scripts/suno-music.py) after explicit confirmation.
+
+---
+
+## Sources
+
+- [Suno MCP](https://suno.com/mcp) · [What is Suno MCP?](https://help.suno.com/en/articles/14551361) · [Connecting Suno MCP](https://help.suno.com/en/articles/14551425) · [MCP FAQ](https://help.suno.com/en/articles/14486145)
+- [Download limits](https://help.suno.com/en/articles/13614785)
+- [Suno Pricing](https://suno.com/pricing)
+- [Introducing Visuals](https://suno.com/blog/introducing-visuals) · [Introduction to Suno Visuals](https://help.suno.com/en/articles/14661121)

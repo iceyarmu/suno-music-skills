@@ -1,0 +1,4 @@
+interface:
+  display_name: "Suno Music"
+  short_description: "End-to-end Suno music creation (387-genre library, songwriting/prompting craft), official remote Suno MCP workflows, and safe CLI trash/restore/delete."
+  default_prompt: "Use $suno-music to help write lyrics or Suno style prompts, run official Suno MCP workflows (https://api.suno.com/mcp) after confirming credit costs, or run scripts/suno-music.py (--trash, --restore, --delete) with browser-session credentials only after my explicit confirmation."
