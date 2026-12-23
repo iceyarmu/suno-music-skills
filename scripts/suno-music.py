@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Manage Suno clip deletion via Suno's studio API (--trash, --restore, --delete)."""
+"""Manage Suno clips via Suno's studio API (--download, --trash, --restore, --delete)."""
 
 import argparse
 import base64
 import http.client
 import json
+import math
+import os
+import random
 import re
+import struct
 import sys
 import time
 import uuid
@@ -18,16 +22,39 @@ AUTH_BASE = "https://auth.suno.com"
 CLERK_JS_VERSION = "5.117.0"
 BATCH_SIZE = 20
 TIMEOUT = 30.0
+TRANSFER_TIMEOUT = 600.0
+STREAM_CHUNK_BYTES = 65536
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
+DOWNLOAD_FORMATS = ("mp3", "m4a", "wav")
+BYTES_PER_SEC = 48000 * 2 * 2
+WAV_HEADER = 44
+WAV_MIN_BYTES = 100_000
+URL_WAIT_SECONDS = 240.0
+STUDIO_POLL_SECONDS = 3.0
+WEB_POLL_SECONDS = 3.0
+LEGACY_POLL_SECONDS = 5.0
+RATE_LIMIT_MIN_SECONDS = 1.0
+RATE_LIMIT_SPREAD_SECONDS = 1.0
+MAX_FILENAME_CHARS = 180
+
 CLIP_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+UNSAFE_FILENAME_RE = re.compile(r'[\/\\:*?"<>|\x00-\x1f]')
+EMBEDDED_UUID_RE = re.compile(
+    r"id=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+)
+ICMT_ID_RE = re.compile(r"(?:^|[\s,;])id=([A-Za-z0-9._-]+)")
 
 
 class SunoError(Exception):
     """Operational error that can be reported directly to the caller."""
+
+
+class SunoAuthError(SunoError):
+    """Authentication or session error that should halt multi-clip runs immediately."""
 
 
 class PartialDeleteError(SunoError):
@@ -38,6 +65,14 @@ class PartialDeleteError(SunoError):
         self.deleted_ids = list(deleted_ids)
         self.failed_batch = dict(failed_batch)
         self.not_attempted_ids = list(not_attempted_ids)
+
+
+class DownloadError(SunoError):
+    """Error raised when one or more clip downloads fail."""
+
+    def __init__(self, message, *, report):
+        super().__init__(message)
+        self.report = report
 
 
 class SunoParser(argparse.ArgumentParser):
@@ -52,6 +87,12 @@ def build_parser():
         allow_abbrev=False,
     )
     action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument(
+        "--download",
+        nargs="+",
+        metavar="CLIP_ID",
+        help="Download one or more clips (default format: mp3; supports mp3, m4a, wav)",
+    )
     action.add_argument(
         "--trash",
         nargs="+",
@@ -88,9 +129,34 @@ def build_parser():
     )
 
     parser.add_argument(
+        "--format",
+        dest="audio_format",
+        choices=DOWNLOAD_FORMATS,
+        default=None,
+        help="Download audio format for --download: mp3 (default), m4a, or wav",
+    )
+    parser.add_argument(
+        "-o",
+        "--out",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="Output directory for --download (default: .)",
+    )
+    parser.add_argument(
+        "--legacy-wav",
+        action="store_true",
+        help="Force legacy convert_wav + wav_file route (requires --format wav)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass monthly quota guard on counted routes and overwrite existing files",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview endpoints, batches, and payloads without sending network writes",
+        help="Preview endpoints, routes, and payloads without sending network requests",
     )
     parser.add_argument(
         "--json",
@@ -124,7 +190,10 @@ def parse_args(argv):
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.trash is not None:
+    if args.download is not None:
+        args.action = "download"
+        raw_ids = args.download
+    elif args.trash is not None:
         args.action = "trash"
         raw_ids = args.trash
     elif args.restore is not None:
@@ -133,6 +202,24 @@ def parse_args(argv):
     else:
         args.action = "delete"
         raw_ids = args.delete
+
+    if args.action != "download":
+        if any(
+            (
+                args.audio_format is not None,
+                args.out is not None,
+                args.legacy_wav,
+                args.force,
+            )
+        ):
+            parser.error("--format, --out, --legacy-wav, and --force can only be used with --download")
+    else:
+        if args.audio_format is None:
+            args.audio_format = "mp3"
+        if args.out is None:
+            args.out = Path(".")
+        if args.legacy_wav and args.audio_format != "wav":
+            parser.error("--legacy-wav can only be used with --format wav")
 
     try:
         args.clip_ids = collect_clip_ids(raw_ids)
@@ -226,6 +313,14 @@ def clerk_headers(cookie_header):
     }
 
 
+def download_headers():
+    """Minimal headers for signed S3 downloads; never send Suno auth headers."""
+    return {
+        "Accept": "*/*",
+        "User-Agent": USER_AGENT,
+    }
+
+
 def error_detail(raw):
     text = raw.decode("utf-8-sig", errors="replace").strip()
     if not text:
@@ -263,7 +358,7 @@ def error_detail(raw):
     return text
 
 
-def http_json_request(method, url, headers, body=None, *, timeout=TIMEOUT):
+def _http_exchange(method, url, headers, body=None, *, timeout=TIMEOUT):
     """Send a single HTTP(S) request without automatic redirects or retries."""
     conn_cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     target = url.path + (f"?{url.query}" if url.query else "")
@@ -288,6 +383,12 @@ def http_json_request(method, url, headers, body=None, *, timeout=TIMEOUT):
         raise SunoError(
             f"{context} redirect{target_info} was not followed (automatic redirects are disabled)"
         )
+    return status, raw, context, request_id
+
+
+def http_json_request(method, url, headers, body=None, *, timeout=TIMEOUT):
+    """Send a single HTTP(S) JSON request without automatic redirects or retries."""
+    status, raw, context, _ = _http_exchange(method, url, headers, body=body, timeout=timeout)
     if not 200 <= status < 300:
         raise SunoError(f"{context} {error_detail(raw)}")
 
@@ -296,6 +397,24 @@ def http_json_request(method, url, headers, body=None, *, timeout=TIMEOUT):
         return status, {}
     try:
         return status, json.loads(text)
+    except ValueError as exc:
+        raise SunoError(f"{context} expected JSON response, got invalid payload") from exc
+
+
+def http_json_poll(url, headers, *, timeout=TIMEOUT):
+    """Send a GET poll request, returning an error dict for non-2xx instead of raising."""
+    status, raw, context, request_id = _http_exchange("GET", url, headers, timeout=timeout)
+    if not 200 <= status < 300:
+        return {
+            "__error": status,
+            "body": error_detail(raw),
+            "request_id": request_id,
+        }
+    text = raw.decode("utf-8-sig", errors="replace").strip()
+    if not text:
+        return {}
+    try:
+        return json.loads(text)
     except ValueError as exc:
         raise SunoError(f"{context} expected JSON response, got invalid payload") from exc
 
@@ -373,7 +492,444 @@ def chunk_list(items, size):
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+def _is_finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def billing_shape(bill):
+    """Validate /api/billing/info/ shape before deciding route or quota eligibility."""
+    if not isinstance(bill, dict):
+        return {"ok": False, "why": "no response"}
+    if bill.get("__error"):
+        detail = bill.get("body")
+        suffix = f" {detail}" if detail else ""
+        return {"ok": False, "why": f"HTTP {bill['__error']}{suffix}"}
+
+    raw_features = bill.get("accessible_features")
+    usage = bill.get("download_usage")
+    shape_ok = (
+        isinstance(raw_features, list)
+        and isinstance(usage, dict)
+        and _is_finite_number(usage.get("current_period_downloads_used"))
+        and _is_finite_number(usage.get("current_period_downloads_limit"))
+    )
+    if not shape_ok:
+        why = (
+            f"unexpected shape (accessible_features={type(raw_features).__name__}, "
+            f"download_usage={type(usage).__name__})"
+        )
+        return {"ok": False, "why": why}
+
+    features = {
+        item["name"]
+        for item in raw_features
+        if isinstance(item, dict) and isinstance(item.get("name"), str)
+    }
+    return {"ok": True, "features": features, "usage": usage}
+
+
+def decide_download_route(audio_format, *, legacy_wav=False, features=None):
+    """Select download route: 'studio', 'web', or 'legacy'."""
+    if audio_format == "wav" and legacy_wav:
+        return "legacy"
+    if features and "studio" in features:
+        return "studio"
+    if audio_format == "wav":
+        return "legacy"
+    return "web"
+
+
+def quota_guard(*, todo_count, usage, route, force=False):
+    """Guard counted routes ('legacy', 'web') against exceeding period download allowance."""
+    if route == "studio" or not usage:
+        return {"ok": True}
+    remaining = int(
+        usage["current_period_downloads_limit"] - usage["current_period_downloads_used"]
+    )
+    if todo_count > remaining and not force:
+        return {"ok": False, "remaining": remaining}
+    return {"ok": True, "remaining": remaining}
+
+
+def interpret_studio_poll(response):
+    """Interpret Studio (/api/studio/clip/{id}/download) and Web (/api/download/clip/{id}) poll payloads."""
+    if response is None:
+        return {"kind": "wait"}
+    if not isinstance(response, dict):
+        return {"kind": "wait"}
+    if response.get("__error"):
+        out = {"kind": "http", "status": response["__error"]}
+        if response.get("body"):
+            out["detail"] = str(response["body"])[:80]
+        return out
+    if response.get("reason") == "rate_limited":
+        return {"kind": "rate_limited"}
+    if response.get("status") == "ready" and response.get("download_url"):
+        return {"kind": "ready", "url": response["download_url"]}
+    if response.get("status") == "error":
+        detail = response.get("detail") or response.get("message") or "unknown"
+        return {"kind": "error", "detail": str(detail)}
+    return {"kind": "wait"}
+
+
+def interpret_legacy_poll(response):
+    """Interpret Legacy (/api/gen/{id}/wav_file/) poll payloads where 404/{} means pending."""
+    if isinstance(response, dict) and not response.get("__error") and response.get("wav_file_url"):
+        return {"kind": "ready", "url": response["wav_file_url"]}
+    if isinstance(response, dict) and response.get("__error") and response["__error"] != 404:
+        out = {"kind": "http", "status": response["__error"]}
+        if response.get("body"):
+            out["detail"] = str(response["body"])[:80]
+        return out
+    return {"kind": "wait"}
+
+
+def fmt_mb(size):
+    return f"{size / 1_000_000:.1f}MB"
+
+
+def fmt_duration(seconds):
+    if not seconds or seconds <= 0:
+        return "?:??"
+    total = round(seconds)
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def check_wav_size(size, duration, head12):
+    if not head12 or len(head12) < 12 or head12[0:4] != b"RIFF" or head12[8:12] != b"WAVE":
+        return {"ok": False, "reason": "not a RIFF/WAVE file"}
+    if size < WAV_MIN_BYTES:
+        return {"ok": False, "reason": f"too small ({size} bytes)"}
+    if duration and duration > 0:
+        expected = duration * BYTES_PER_SEC + WAV_HEADER
+        ratio = size / expected
+        if ratio < 0.97 or ratio > 1.05:
+            return {
+                "ok": False,
+                "reason": (
+                    f"size {fmt_mb(size)} vs expected {fmt_mb(expected)} "
+                    f"for {fmt_duration(duration)} — truncated?"
+                ),
+            }
+    return {"ok": True}
+
+
+def read_embedded_wav_id(file_obj, size):
+    """Walk RIFF chunks and return embedded clip id from LIST/INFO ICMT, or None."""
+    file_obj.seek(0)
+    hdr = file_obj.read(12)
+    if len(hdr) < 12 or hdr[0:4] != b"RIFF" or hdr[8:12] != b"WAVE":
+        return None
+    offset = 12
+    while offset + 8 <= size:
+        file_obj.seek(offset)
+        chunk_hdr = file_obj.read(8)
+        if len(chunk_hdr) < 8:
+            return None
+        chunk_id = chunk_hdr[0:4]
+        chunk_len = struct.unpack("<I", chunk_hdr[4:8])[0]
+        if chunk_id == b"LIST":
+            read_len = min(chunk_len, 65536)
+            buf = file_obj.read(read_len)
+            if buf[:4] == b"INFO":
+                sub_off = 4
+                while sub_off + 8 <= len(buf):
+                    sub_id = buf[sub_off : sub_off + 4]
+                    sub_len = struct.unpack("<I", buf[sub_off + 4 : sub_off + 8])[0]
+                    sub_data = buf[sub_off + 8 : sub_off + 8 + sub_len]
+                    if sub_id == b"ICMT":
+                        text = sub_data.decode("latin-1").rstrip("\x00")
+                        match = ICMT_ID_RE.search(text)
+                        if match:
+                            return match.group(1)
+                    sub_off += 8 + sub_len + (sub_len & 1)
+            fallback = EMBEDDED_UUID_RE.search(buf.decode("latin-1"))
+            if fallback:
+                return fallback.group(1)
+        offset += 8 + chunk_len + (chunk_len & 1)
+    return None
+
+
+def verify_wav_file(path, *, duration=0.0, clip_id=None):
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        head12 = handle.read(12)
+        basic = check_wav_size(size, duration, head12)
+        if not basic["ok"]:
+            return {"ok": False, "size": size, "reason": basic["reason"], "id_verified": False}
+        embedded = read_embedded_wav_id(handle, size)
+
+    if embedded and clip_id and embedded.lower() != clip_id.lower():
+        return {
+            "ok": False,
+            "size": size,
+            "id_verified": False,
+            "reason": (
+                f"embedded clip id {embedded[:8]}... is not {clip_id[:8]}... "
+                "— a different take is under this name"
+            ),
+        }
+    return {"ok": True, "size": size, "id_verified": bool(embedded)}
+
+
+def verify_mp3_file(path):
+    size = path.stat().st_size
+    if size == 0:
+        return {"ok": False, "size": 0, "reason": "empty MP3 file", "id_verified": False}
+    with path.open("rb") as handle:
+        head = handle.read(3)
+    if len(head) < 2:
+        return {"ok": False, "size": size, "reason": "not a valid MP3 file", "id_verified": False}
+    is_id3 = len(head) >= 3 and head[0:3] == b"ID3"
+    is_mpeg_sync = head[0] == 0xFF and (head[1] & 0xE0) == 0xE0
+    if not (is_id3 or is_mpeg_sync):
+        return {
+            "ok": False,
+            "size": size,
+            "reason": "not a valid MP3 file (missing ID3 tag or MPEG frame sync)",
+            "id_verified": False,
+        }
+    return {"ok": True, "size": size, "id_verified": False}
+
+
+def verify_m4a_file(path):
+    size = path.stat().st_size
+    if size == 0:
+        return {"ok": False, "size": 0, "reason": "empty M4A file", "id_verified": False}
+    with path.open("rb") as handle:
+        head = handle.read(12)
+    if len(head) < 8 or head[4:8] != b"ftyp":
+        return {
+            "ok": False,
+            "size": size,
+            "reason": "not a valid M4A file (missing ISO BMFF ftyp box)",
+            "id_verified": False,
+        }
+    return {"ok": True, "size": size, "id_verified": False}
+
+
+def verify_downloaded_file(path, audio_format, *, duration=0.0, clip_id=None):
+    if audio_format == "wav":
+        return verify_wav_file(path, duration=duration, clip_id=clip_id)
+    if audio_format == "mp3":
+        return verify_mp3_file(path)
+    if audio_format == "m4a":
+        return verify_m4a_file(path)
+    raise SunoError(f"Unsupported audio format: {audio_format}")
+
+
+def sanitize_filename_part(text):
+    cleaned = UNSAFE_FILENAME_RE.sub("_", text)
+    cleaned = " ".join(cleaned.split())
+    cleaned = cleaned.strip(". ")
+    return cleaned
+
+
+def build_audio_filename(clip_id, audio_format, title="", *, used_names=None, max_chars=MAX_FILENAME_CHARS):
+    ext = f".{audio_format}"
+    clean_title = sanitize_filename_part(title) if title else ""
+    if clean_title:
+        short_id = clip_id[:8]
+        suffix = f" - {short_id}"
+        max_title_len = max(1, max_chars - len(suffix))
+        stem = f"{clean_title[:max_title_len].rstrip('. ')}{suffix}"
+        candidate = f"{stem}{ext}"
+        if used_names is not None and candidate in used_names:
+            full_suffix = f" - {clip_id}"
+            max_title_len = max(1, max_chars - len(full_suffix))
+            stem = f"{clean_title[:max_title_len].rstrip('. ')}{full_suffix}"
+            candidate = f"{stem}{ext}"
+    else:
+        candidate = f"{clip_id}{ext}"
+
+    if used_names is not None:
+        while candidate in used_names:
+            candidate = f"{Path(candidate).stem}_{ext}"
+        used_names.add(candidate)
+    return candidate
+
+
+def fetch_clip_metadata(clip_id, token):
+    """Best-effort fetch of clip title and duration; never blocks a download on error."""
+    endpoint = build_endpoint(API_BASE, f"/api/clip/{quote(clip_id, safe='')}")
+    try:
+        _, data = http_json_request("GET", endpoint, studio_headers(token))
+    except (SunoError, OSError, http.client.HTTPException):
+        return {"title": "", "duration": 0.0}
+
+    if not isinstance(data, dict):
+        return {"title": "", "duration": 0.0}
+    raw_title = data.get("title")
+    title = raw_title.strip() if isinstance(raw_title, str) else ""
+
+    meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    raw_duration = meta.get("duration") if meta.get("duration") is not None else data.get("duration")
+    duration = 0.0
+    if raw_duration is not None and not isinstance(raw_duration, bool):
+        try:
+            parsed = float(raw_duration)
+            if math.isfinite(parsed) and parsed > 0:
+                duration = parsed
+        except (TypeError, ValueError):
+            duration = 0.0
+    return {"title": title, "duration": duration}
+
+
+def wait_download_url(
+    clip_id,
+    route,
+    audio_format,
+    token,
+    *,
+    timeout_seconds=URL_WAIT_SECONDS,
+    sleep=None,
+    now=None,
+    rand=None,
+):
+    """Poll Suno's API until a fresh signed S3 URL is ready or the deadline expires."""
+    sleep_fn = time.sleep if sleep is None else sleep
+    now_fn = time.monotonic if now is None else now
+    rand_fn = random.random if rand is None else rand
+
+    quoted_id = quote(clip_id, safe="")
+    if route == "studio":
+        poll_url = build_endpoint(
+            API_BASE,
+            f"/api/studio/clip/{quoted_id}/download",
+            f"format={quote(audio_format, safe='')}",
+        )
+        poll_interval = STUDIO_POLL_SECONDS
+        label = "studio download"
+    elif route == "web":
+        poll_url = build_endpoint(
+            API_BASE,
+            f"/api/download/clip/{quoted_id}",
+            f"format={quote(audio_format, safe='')}",
+        )
+        poll_interval = WEB_POLL_SECONDS
+        label = "clip download"
+    else:
+        poll_url = build_endpoint(API_BASE, f"/api/gen/{quoted_id}/wav_file/")
+        poll_interval = LEGACY_POLL_SECONDS
+        label = "wav_file"
+
+    deadline = now_fn() + timeout_seconds
+    while True:
+        payload = http_json_poll(poll_url, studio_headers(token))
+        if route in ("studio", "web"):
+            decision = interpret_studio_poll(payload)
+            if decision["kind"] == "ready":
+                return decision["url"]
+            if decision["kind"] == "http":
+                detail = f" {decision['detail']}" if decision.get("detail") else ""
+                if decision["status"] == 401:
+                    raise SunoAuthError(f"{label} HTTP 401{detail} — session unauthorized")
+                raise SunoError(f"{label} HTTP {decision['status']}{detail}")
+            if decision["kind"] == "error":
+                raise SunoError(f"{label} failed: {decision['detail']}")
+            delay = (
+                RATE_LIMIT_MIN_SECONDS + rand_fn() * RATE_LIMIT_SPREAD_SECONDS
+                if decision["kind"] == "rate_limited"
+                else poll_interval
+            )
+        else:
+            decision = interpret_legacy_poll(payload)
+            if decision["kind"] == "ready":
+                return decision["url"]
+            if decision["kind"] == "http":
+                detail = f" {decision['detail']}" if decision.get("detail") else ""
+                if decision["status"] == 401:
+                    raise SunoAuthError(f"{label} HTTP 401{detail} — session unauthorized")
+                raise SunoError(f"{label} HTTP {decision['status']}{detail}")
+            delay = poll_interval
+
+        remaining = deadline - now_fn()
+        if remaining <= 0:
+            break
+        sleep_fn(min(delay, remaining))
+
+    if route == "legacy":
+        raise SunoError("WAV conversion did not finish in time (4 minute timeout)")
+    raise SunoError(f"{audio_format.upper()} render did not finish in time (4 minute timeout)")
+
+
+def stream_signed_download(url_str, part_path, *, timeout=TRANSFER_TIMEOUT):
+    """Stream a signed download URL to a .part file without forwarding Suno credentials."""
+    if not isinstance(url_str, str) or not url_str.strip():
+        raise SunoError("Download URL returned by Suno was empty")
+    parsed = urlsplit(url_str.strip())
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        raise SunoError(f"Invalid signed download URL scheme or host: {parsed.scheme or '(none)'}")
+
+    conn_cls = (
+        http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    )
+    target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    with closing(conn_cls(parsed.hostname, parsed.port, timeout=timeout)) as conn:
+        conn.request("GET", target, headers=download_headers())
+        with conn.getresponse() as response:
+            status = response.status
+            location = response.getheader("Location")
+            if 300 <= status < 400:
+                target_info = f" to {location}" if location else ""
+                raise SunoError(
+                    f"Download HTTP {status} redirect{target_info} was not followed "
+                    "(automatic redirects are disabled)"
+                )
+            if not 200 <= status < 300:
+                raw = response.read(4096)
+                raise SunoError(f"Download HTTP {status} {error_detail(raw)}")
+
+            written = 0
+            with part_path.open("wb") as handle:
+                while True:
+                    chunk = response.read(STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    written += len(chunk)
+            return written
+
+
 def build_plan(args):
+    if args.action == "download":
+        audio_format = args.audio_format
+        endpoints = {
+            "billing": build_endpoint(API_BASE, "/api/billing/info/").geturl(),
+            "clip_metadata": build_endpoint(API_BASE, "/api/clip/{clip_id}").geturl(),
+        }
+        if audio_format == "wav":
+            if not args.legacy_wav:
+                endpoints["studio_download"] = build_endpoint(
+                    API_BASE, "/api/studio/clip/{clip_id}/download", "format=wav"
+                ).geturl()
+            endpoints["legacy_convert"] = build_endpoint(
+                API_BASE, "/api/gen/{clip_id}/convert_wav/"
+            ).geturl()
+            endpoints["legacy_wav_file"] = build_endpoint(
+                API_BASE, "/api/gen/{clip_id}/wav_file/"
+            ).geturl()
+        else:
+            endpoints["studio_download"] = build_endpoint(
+                API_BASE, "/api/studio/clip/{clip_id}/download", f"format={audio_format}"
+            ).geturl()
+            endpoints["web_download"] = build_endpoint(
+                API_BASE, "/api/download/clip/{clip_id}", f"format={audio_format}"
+            ).geturl()
+
+        return {
+            "dry_run": True,
+            "action": "download",
+            "format": audio_format,
+            "out_dir": str(args.out.resolve()),
+            "route_mode": "legacy" if args.legacy_wav else "auto",
+            "legacy_wav": bool(args.legacy_wav),
+            "force": bool(args.force),
+            "endpoints": endpoints,
+            "clip_ids": list(args.clip_ids),
+            "count": len(args.clip_ids),
+        }
+
     if args.action in ("trash", "restore"):
         is_trash = args.action == "trash"
         endpoint = build_endpoint(API_BASE, "/api/gen/trash")
@@ -403,6 +959,203 @@ def build_plan(args):
         "count": len(args.clip_ids),
         "batches": batches,
     }
+
+
+def execute_download(args, token, auth_mode):
+    audio_format = args.audio_format
+    out_dir = args.out.resolve()
+    if out_dir.exists() and not out_dir.is_dir():
+        raise SunoError(f"Output path is not a directory: {out_dir}")
+
+    billing_url = build_endpoint(API_BASE, "/api/billing/info/")
+    bill = http_json_poll(billing_url, studio_headers(token))
+    shape = billing_shape(bill)
+    if not shape["ok"]:
+        if not (audio_format == "wav" and args.legacy_wav and args.force):
+            raise SunoError(
+                f"Could not read /api/billing/info/ ({shape['why']}) — cannot verify safe "
+                "download route or remaining allowance. Re-run in a moment"
+                + (
+                    "; to proceed unguarded on the legacy WAV route, pass --legacy-wav --force"
+                    if audio_format == "wav"
+                    else ""
+                )
+            )
+        features = set()
+        usage = None
+    else:
+        features = shape["features"]
+        usage = shape["usage"]
+
+    route = decide_download_route(audio_format, legacy_wav=args.legacy_wav, features=features)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    used_names = set()
+    planned = []
+    results = []
+    for clip_id in args.clip_ids:
+        meta = fetch_clip_metadata(clip_id, token)
+        filename = build_audio_filename(
+            clip_id,
+            audio_format,
+            meta["title"],
+            used_names=used_names,
+        )
+        target_path = out_dir / filename
+        if target_path.exists() and not args.force:
+            results.append(
+                {
+                    "clip_id": clip_id,
+                    "status": "skipped",
+                    "reason": "already_exists",
+                    "route": route,
+                    "format": audio_format,
+                    "title": meta["title"],
+                    "duration": meta["duration"],
+                    "path": str(target_path),
+                }
+            )
+            continue
+        planned.append(
+            {
+                "clip_id": clip_id,
+                "title": meta["title"],
+                "duration": meta["duration"],
+                "path": target_path,
+            }
+        )
+
+    if planned:
+        guard = quota_guard(
+            todo_count=len(planned),
+            usage=usage,
+            route=route,
+            force=args.force,
+        )
+        if not guard["ok"]:
+            raise SunoError(
+                f"{len(planned)} clip(s) to download exceeds remaining download allowance "
+                f"({guard['remaining']} left this period on the {route} route). "
+                "Pass --force to override."
+            )
+
+    auth_aborted = False
+    for item in planned:
+        clip_id = item["clip_id"]
+        target_path = item["path"]
+        part_path = Path(f"{target_path}.part")
+
+        if auth_aborted:
+            results.append(
+                {
+                    "clip_id": clip_id,
+                    "status": "failed",
+                    "route": route,
+                    "format": audio_format,
+                    "title": item["title"],
+                    "duration": item["duration"],
+                    "path": str(target_path),
+                    "error": "not attempted after HTTP 401 session failure",
+                }
+            )
+            continue
+
+        try:
+            if route == "legacy":
+                convert_url = build_endpoint(
+                    API_BASE, f"/api/gen/{quote(clip_id, safe='')}/convert_wav/"
+                )
+                http_json_request("POST", convert_url, studio_headers(token), body=b"")
+
+            signed_url = wait_download_url(clip_id, route, audio_format, token)
+            stream_signed_download(signed_url, part_path)
+            verification = verify_downloaded_file(
+                part_path,
+                audio_format,
+                duration=item["duration"],
+                clip_id=clip_id,
+            )
+            if not verification["ok"]:
+                raise SunoError(
+                    f"{audio_format.upper()} verification failed: {verification['reason']}"
+                )
+            os.replace(part_path, target_path)
+            results.append(
+                {
+                    "clip_id": clip_id,
+                    "status": "downloaded",
+                    "route": route,
+                    "format": audio_format,
+                    "title": item["title"],
+                    "duration": item["duration"],
+                    "path": str(target_path),
+                    "size": verification["size"],
+                    "id_verified": verification["id_verified"],
+                }
+            )
+        except SunoAuthError as exc:
+            _cleanup_part(part_path)
+            auth_aborted = True
+            results.append(
+                {
+                    "clip_id": clip_id,
+                    "status": "failed",
+                    "route": route,
+                    "format": audio_format,
+                    "title": item["title"],
+                    "duration": item["duration"],
+                    "path": str(target_path),
+                    "error": str(exc),
+                }
+            )
+        except (SunoError, OSError, http.client.HTTPException) as exc:
+            _cleanup_part(part_path)
+            results.append(
+                {
+                    "clip_id": clip_id,
+                    "status": "failed",
+                    "route": route,
+                    "format": audio_format,
+                    "title": item["title"],
+                    "duration": item["duration"],
+                    "path": str(target_path),
+                    "error": str(exc),
+                }
+            )
+
+    downloaded_count = sum(1 for item in results if item["status"] == "downloaded")
+    skipped_count = sum(1 for item in results if item["status"] == "skipped")
+    failed_items = [item for item in results if item["status"] == "failed"]
+
+    report = {
+        "action": "download",
+        "auth_mode": auth_mode,
+        "format": audio_format,
+        "route": route,
+        "out_dir": str(out_dir),
+        "usage": usage,
+        "count": len(results),
+        "downloaded_count": downloaded_count,
+        "skipped_count": skipped_count,
+        "failed_count": len(failed_items),
+        "clips": results,
+    }
+    if failed_items:
+        first_err = failed_items[0]["error"]
+        raise DownloadError(
+            f"Download failed for {len(failed_items)}/{len(results)} clip(s): {first_err}",
+            report=report,
+        )
+    return report
+
+
+def _cleanup_part(part_path):
+    try:
+        part_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
 
 
 def execute_trash(args, token, auth_mode):
@@ -477,8 +1230,34 @@ def redact_secrets(text, secrets):
     return result
 
 
+def redact_structure(value, secrets):
+    if isinstance(value, str):
+        return redact_secrets(value, secrets)
+    if isinstance(value, list):
+        return [redact_structure(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {k: redact_structure(v, secrets) for k, v in value.items()}
+    return value
+
+
 def format_text_output(result):
     if result.get("dry_run"):
+        if result["action"] == "download":
+            if result["route_mode"] == "legacy":
+                route_desc = "legacy (forced by --legacy-wav)"
+            elif result["format"] == "wav":
+                route_desc = "auto (Studio if account has 'studio' feature, else Legacy WAV)"
+            else:
+                route_desc = "auto (Studio if account has 'studio' feature, else Web download)"
+            lines = [
+                f"Dry run (download): {result['count']} clip(s) as .{result['format']}",
+                f"Output directory: {result['out_dir']}",
+                f"Route mode: {route_desc}",
+                f"Force: {'true' if result['force'] else 'false'}",
+                f"Clip IDs: {', '.join(result['clip_ids'])}",
+            ]
+            return "\n".join(lines)
+
         lines = [
             f"Dry run ({result['action']}): {result['method']} {result['endpoint']}",
             f"Clip count: {result['count']} ({len(result['batches'])} batch(es))",
@@ -490,6 +1269,22 @@ def format_text_output(result):
         return "\n".join(lines)
 
     action = result["action"]
+    if action == "download":
+        lines = [
+            f"Download ({result['format']}, {result['route']} route -> {result['out_dir']}): "
+            f"{result['downloaded_count']} downloaded, {result['skipped_count']} skipped"
+        ]
+        for item in result["clips"]:
+            name = Path(item["path"]).name
+            if item["status"] == "downloaded":
+                verified = ", id verified" if item.get("id_verified") else ""
+                lines.append(f"  [OK] {item['clip_id']} -> {name} ({fmt_mb(item['size'])}{verified})")
+            elif item["status"] == "skipped":
+                lines.append(
+                    f"  [SKIP] {item['clip_id']} -> {name} (already exists; pass --force to overwrite)"
+                )
+        return "\n".join(lines)
+
     if action in ("trash", "restore"):
         verb = "Moved to trash" if action == "trash" else "Restored from trash"
         return (
@@ -522,7 +1317,9 @@ def main(argv=None):
             return 0
 
         token, auth_mode = resolve_token(args, secrets=secrets)
-        if args.action in ("trash", "restore"):
+        if args.action == "download":
+            result = execute_download(args, token, auth_mode)
+        elif args.action in ("trash", "restore"):
             result = execute_trash(args, token, auth_mode)
         else:
             result = execute_delete(args, token, auth_mode)
@@ -532,6 +1329,18 @@ def main(argv=None):
         else:
             print(format_text_output(result))
         return 0
+    except DownloadError as exc:
+        redacted_report = redact_structure(exc.report, secrets)
+        if args.as_json:
+            print(json.dumps(redacted_report, indent=2, ensure_ascii=False))
+        print(
+            f"Operation failed: {' '.join(redact_secrets(str(exc), secrets).split())[:500]}",
+            file=sys.stderr,
+        )
+        for item in redacted_report["clips"]:
+            if item["status"] == "failed":
+                print(f"  [FAIL] {item['clip_id']}: {item['error']}", file=sys.stderr)
+        return 1
     except PartialDeleteError as exc:
         redacted_error = redact_secrets(exc.failed_batch["error"], secrets)
         failed_batch = {**exc.failed_batch, "error": redacted_error}

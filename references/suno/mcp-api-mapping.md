@@ -1,6 +1,6 @@
 # Suno MCP: Setup, Costs, and API Mapping
 
-Suno runs an official remote MCP server at `https://api.suno.com/mcp`, available on every Suno plan. Songs use your plan's song credits; Visuals require a paid plan and Visuals credits. When connected, your AI client can generate, inspect, edit, extend, check, download, and organize tracks directly. When it is not connected (or for features the server does not expose), fall back to `suno.com` — and for moving clips to trash, restoring, or permanently deleting clips (which the official MCP server does not provide), use [suno-music.py](../../scripts/suno-music.py).
+Suno runs an official remote MCP server at `https://api.suno.com/mcp`, available on every Suno plan. Songs use your plan's song credits; Visuals require a paid plan and Visuals credits. When connected, your AI client can generate, inspect, edit, extend, check, split stems, create visuals, and organize tracks directly. When it is not connected (or for features the server does not expose), fall back to `suno.com` — and for downloading audio files (`mp3` default, `m4a`, lossless `wav`) as well as moving clips to trash, restoring, or permanently deleting clips (which the official MCP server does not provide), use [suno-music.py](../../scripts/suno-music.py).
 
 > **Related workflows**: [suno-mcp-workflow.md](../workflows/suno-mcp-workflow.md), [suno-prompting.md](../workflows/suno-prompting.md)
 > **Related docs**: [models.md](models.md), [creative-sliders.md](creative-sliders.md), [tips-and-tricks.md](tips-and-tricks.md), [workspace-management.md](workspace-management.md)
@@ -67,10 +67,11 @@ Suno maintains three separate balances: **song credits**, **download credits** (
 | `audio-stems-create`, `twelve` (two takes of 12 stems) | 50 *(measured)* | 0 |
 | `audio-stems-create`, `two` (vocals + instrumental) | 10 | 0 |
 | Listen on the song's `suno.com` page or embed player | 0 | 0 |
-| First `audio-download` of a song (MP3 or WAV) | 0 | 1 *(measured)* |
-| Any later download of that same song (either format) | 0 | 0 *(measured)* |
-| Downloading stems of a song that has already been downloaded | 0 | 0 *(measured)* |
-| Downloading a WAV inside Suno Studio (Premier) | 0 | 0 *(measured once)* |
+| Downloading audio via `scripts/suno-music.py --download` on Premier + Studio (`mp3`, `m4a`, `wav`) | 0 | 0 *(measured via Studio endpoint)* |
+| Downloading audio via `scripts/suno-music.py --download` on non-Studio plans / `--legacy-wav` | 0 | 1 per new clip *(guarded by quota)* |
+| First MCP `audio-download` unlock of a song (e.g., before `visuals-download`) | 0 | 1 *(measured)* |
+| Any later download of that same unlocked song | 0 | 0 *(measured)* |
+| Downloading stems of a song that has already been unlocked | 0 | 0 *(measured)* |
 | `workspaces-create`, `workspaces-update-clips`, `workspaces-list` | 0 *(measured)* | 0 *(measured)* |
 | `audio-listen` question, `audio-lyrics-alignment`, `audio-analysis` | 0 *(measured)* | 0 *(measured)* |
 | `audio-like`, `audio-unlike` | 0 *(measured)* | 0 *(measured)* |
@@ -159,11 +160,12 @@ Do **not** use third-party reseller parameter names (`prompt`, `vocalGender`, `n
 - Always pass an `idempotency_key` and reuse it on a timeout retry to avoid double charges.
 - `audio-wait` and `audio-retrieve` return `song_url` (`https://suno.com/song/<id>`), not a direct audio download link, plus generation metadata (`metadata.model`, `negative_style`, `max_mode`, `controls`, `duration`, `lyrics`).
 
-**Downloads**
-- Call `audio-download(id, format: "wav" | "mp3")` **without** `confirm` first. If it returns `status: "requires_credit"`, inform the user of the 1 download credit cost and balance, wait for approval, then call again with `confirm: true`.
-- `status: "processing"` → poll `audio-download` again.
-- Space download calls ~2 seconds apart; bursts trigger `rate_limited` with `retry_after_seconds`.
-- Download URLs expire in 1 hour. WAV is 16-bit / 48 kHz stereo; MP3 is ~184 kbps.
+**Downloads (Routed to `scripts/suno-music.py --download`)**
+- Route all audio downloads (`mp3` default, `m4a`, or 16-bit / 48 kHz lossless `wav`) to [scripts/suno-music.py](../../scripts/suno-music.py) `--download` with `--format {mp3,m4a,wav}` and browser-session `--token` / `--cookie` / `--cookie-file`.
+- Accounts with `studio` access automatically use `GET /api/studio/clip/{id}/download?format={mp3|m4a|wav}` (works on plain workspace clips without creating a Studio project, uncounted on Premier+Studio).
+- Accounts without `studio` access automatically fall back to `GET /api/download/clip/{id}?format={mp3|m4a}` (for `mp3`/`m4a`) or `POST /api/gen/{id}/convert_wav/` + `GET /api/gen/{id}/wav_file/` (for `wav`, also selectable via `--format wav --legacy-wav`), protected by the monthly quota guard unless `--force` is passed.
+- Reserve MCP `audio-download(id, format: "mp3")` (without `confirm` first) only for checking or unlocking a clip when required by `visuals-download` (`403 clip_not_unlocked`).
+- Signed download URLs expire in 1 hour; the script streams directly to `.part` (never sending Suno auth headers to S3), verifies file format integrity, and atomically renames.
 
 **Stems**
 - `audio-stems-create(id, mode: "twelve" | "two", idempotency_key)` returns `{"id": "stemgrp_...", "status": "pending", "stems": [...]}`. Poll `audio-stems-retrieve(id, group_id)` every ~20 seconds until no longer `pending` (~1.5 minutes).
@@ -267,12 +269,12 @@ Visuals require a paid plan and spend **Visuals credits** (separate from song cr
 
 ---
 
-## Suno Studio (Premier)
+## Suno Studio Endpoint (Premier)
 
 Suno Studio (`https://suno.com/studio?for_clip_id=<clip_id>&create_new=1`) is available on Premier plans:
 
-- Selecting the full waveform and clicking **Download .WAV** produces a 16-bit / 48 kHz stereo WAV without spending a monthly download credit *(measured once; per Suno's FAQ, Studio downloads are unlimited)*.
-- Note: A Studio export does **not** unlock the clip for MCP `audio-download`, stems, or `visuals-download` — those still require 1 download credit if not yet unlocked.
+- `scripts/suno-music.py --download` automatically calls `GET /api/studio/clip/{id}/download?format={mp3|m4a|wav}` whenever `accessible_features` includes `studio` (without adding the clip to a Studio project) and downloads verified `mp3`, `m4a`, or 16-bit / 48 kHz stereo `wav` without consuming monthly download credits *(per Suno's FAQ, Studio downloads are unlimited)*.
+- Note: A Studio export does **not** unlock the clip for `visuals-download` — if `visuals-download` returns `403 clip_not_unlocked`, check or unlock the song via MCP `audio-download`.
 
 ---
 
@@ -282,7 +284,7 @@ When Suno MCP is not connected, not authenticated, lacks a feature, or the track
 
 1. Present clean, copy-ready **Title**, **Style Box**, **Exclude Styles**, **Lyrics Box**, and **Generation Settings** (`Model`, `Variety: Off`, `Max Mode`, sliders, `Duration`).
 2. Direct the user to paste them into `suno.com` (Custom / Advanced Mode).
-3. If the user later wants to trash, restore, or permanently delete generated clips, run [scripts/suno-music.py](../../scripts/suno-music.py) after explicit confirmation.
+3. To download generated tracks (`--download`, default `mp3` or `--format m4a|wav`) or trash, restore, or permanently delete clips, run [scripts/suno-music.py](../../scripts/suno-music.py) (asking explicit confirmation before `--trash` or `--delete`).
 
 ---
 

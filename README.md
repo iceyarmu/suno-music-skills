@@ -9,8 +9,8 @@ A unified, lightweight Agent Skill (`suno-music`) for end-to-end Suno AI music c
 It brings three capabilities together into a single progressive-disclosure skill without heavy local MCP servers, album databases, or `.env` credential files:
 
 1. **Suno Craft Knowledge & 387-Genre Library** ([references/suno/](references/suno/README.md), [references/workflows/](references/workflows/songwriting-and-review.md), [references/genres/](references/genres/INDEX.md)): Suno v6.1/v6 prompting best practices, model catalog, creative sliders, structure/voice/instrumental tags, pronunciation & homograph QC, artist blocklist, 100 expert tips, and 387 detailed genre guides.
-2. **Official Remote Suno MCP Workflow** (`https://api.suno.com/mcp`, `mcp__suno__*`): Direct orchestration guidelines for credit checks, song/cover/spoken-word/MIDI generation, free `audio-listen` take checks, targeted edits, extensions, sound effects, saved Voices, Visuals (cover art, lyric video, music video), workspaces, and WAV/stems downloads—with manual `suno.com` fallback when disconnected.
-3. **Clip Trash / Restore / Permanent Delete CLI** ([scripts/suno-music.py](scripts/suno-music.py)): Complements the official Suno MCP server (which exposes no clip deletion tools) using Python 3.9+ stdlib only, safe 20-clip delete batching, and short-lived browser-session credentials (`--token` or `--cookie` / `--cookie-file`).
+2. **Official Remote Suno MCP Workflow** (`https://api.suno.com/mcp`, `mcp__suno__*`): Direct orchestration guidelines for credit checks, song/cover/spoken-word/MIDI generation, free `audio-listen` take checks, targeted edits, extensions, sound effects, stem splitting, saved Voices, Visuals (cover art, lyric video, music video), and workspace management—with manual `suno.com` fallback when disconnected.
+3. **Audio Download & Clip Lifecycle CLI** ([scripts/suno-music.py](scripts/suno-music.py)): Unified audio downloading (`--download` with `--format mp3|m4a|wav`, defaulting to `mp3`, automatic Studio/Web/Legacy routing, quota guard, and local integrity verification) plus clip trash (`--trash`), restore (`--restore`), and 20-clip batched permanent delete (`--delete`) using Python 3.9+ stdlib only and short-lived browser-session credentials (`--token` or `--cookie` / `--cookie-file`).
 
 ---
 
@@ -27,7 +27,7 @@ It brings three capabilities together into a single progressive-disclosure skill
 │   │   ├── suno-prompting.md         # Style Box, models, sliders, exclusions, troubleshooting
 │   │   └── suno-mcp-workflow.md      # Official remote Suno MCP operations & CLI boundary
 │   └── genres/                       # INDEX.md + 387 genres (512 markdown docs)
-├── scripts/suno-music.py             # Stdlib CLI for --trash, --restore, --delete
+├── scripts/suno-music.py             # Stdlib CLI for --download, --trash, --restore, --delete
 └── tests/test_suno_music.py          # Fully offline unit tests (zero live requests)
 ```
 
@@ -80,9 +80,18 @@ Agents follow [SKILL.md](SKILL.md):
 
 ---
 
-## Clip Deletion CLI (`scripts/suno-music.py`)
+## Audio Download & Clip Management CLI (`scripts/suno-music.py`)
 
-Because Suno's official MCP server does not expose clip trash, restore, or delete tools, `scripts/suno-music.py` handles clip cleanup via Suno's studio API with zero third-party dependencies (Python 3.9+ stdlib only) and no `.env` files.
+`scripts/suno-music.py` unifies audio downloads (`--download`, defaulting to `mp3` and supporting `m4a` and lossless `wav`) and clip deletion (`--trash`, `--restore`, `--delete` — not exposed by Suno's official MCP server) via Suno's studio API with zero third-party dependencies (Python 3.9+ stdlib only) and no `.env` files.
+
+### Download Routing & Verification
+
+- **Format selection**: `--format {mp3,m4a,wav}` (default: `mp3`).
+- **Studio route (automatic on Studio-enabled accounts)**: Checks `GET /api/billing/info/` first (fails closed if unreadable). When `accessible_features` includes `studio` (and `--legacy-wav` is not passed), polls `GET /api/studio/clip/{id}/download?format={mp3|m4a|wav}` (every 3s up to 4 min, 1–2s jittered backoff on `rate_limited`) directly on plain workspace clips—no Studio project needed, uncounted on Premier+Studio plans.
+- **Non-Studio fallback (monthly quota guarded unless `--force`)**:
+  - `mp3` / `m4a`: polls `GET /api/download/clip/{id}?format={mp3|m4a}` every 3s up to 4 min.
+  - `wav` (or forced via `--format wav --legacy-wav`): calls `POST /api/gen/{id}/convert_wav/` then polls `GET /api/gen/{id}/wav_file/` every 5s up to 4 min.
+- **Safe streaming & verification**: Streams the signed S3 URL to `<target>.<ext>.part` without sending Suno auth headers to S3 (never constructs CDN URLs), verifies format integrity (`mp3`: ID3 / MPEG frame sync; `m4a`: ISO BMFF `ftyp` box; `wav`: RIFF/WAVE header, duration-based size tolerance, and embedded `LIST/INFO` `ICMT` `id=<clip_id>` check), atomically renames on success, and cleans up `.part` on error. Existing files are skipped unless `--force` is passed.
 
 ### Safety Policy
 
@@ -99,6 +108,18 @@ Because Suno's official MCP server does not expose clip trash, restore, or delet
 - `--cookie <COOKIE>` or `--cookie-file <PATH>`: A browser `Cookie` header containing `__client=...`, or the raw `__client` JWT value (exchanged automatically via Clerk at `auth.suno.com`).
 
 ```bash
+# Download MP3 (default format) into ./downloads
+python3 scripts/suno-music.py --download <clip_id_1> <clip_id_2> --out ./downloads --token <jwt>
+
+# Download lossless WAV (auto Studio route when available, else Legacy WAV)
+python3 scripts/suno-music.py --download <clip_id_1> --format wav --out ./downloads --token <jwt>
+
+# Download M4A using a browser __client cookie file
+python3 scripts/suno-music.py --download <clip_id_1> --format m4a --cookie-file /path/to/cookie.txt --out ./downloads
+
+# Force Legacy WAV conversion (two-step convert_wav + wav_file/)
+python3 scripts/suno-music.py --download <clip_id_1> --format wav --legacy-wav --out ./downloads --token <jwt>
+
 # Move one or more clips to trash (reversible)
 python3 scripts/suno-music.py --trash <clip_id_1> <clip_id_2> --token <jwt>
 
@@ -111,7 +132,8 @@ python3 scripts/suno-music.py --delete <clip_id_1> <clip_id_2> --token <jwt>
 # Authenticate with a browser __client cookie instead of a Bearer JWT
 python3 scripts/suno-music.py --trash <clip_id_1> --cookie '__client=<value>'
 
-# Preview endpoints, batches, and payloads without making network writes
+# Preview plans, endpoints, and payloads without making network requests
+python3 scripts/suno-music.py --download <clip_id_1> --format wav --out ./downloads --dry-run --json
 python3 scripts/suno-music.py --delete <clip_id_1> <clip_id_2> --dry-run --json
 ```
 
@@ -119,20 +141,25 @@ python3 scripts/suno-music.py --delete <clip_id_1> <clip_id_2> --dry-run --json
 
 | Option | Usage |
 | --- | --- |
+| `--download CLIP_ID [CLIP_ID ...]` | Download one or more clips (default format: `mp3`; supports `mp3`, `m4a`, `wav`) |
 | `--trash CLIP_ID [CLIP_ID ...]` | Move one or more clips to trash (`POST /api/gen/trash`, `trash: true`) |
 | `--restore CLIP_ID [CLIP_ID ...]` | Restore one or more clips from trash (`POST /api/gen/trash`, `trash: false`) |
 | `--delete CLIP_ID [CLIP_ID ...]` | Permanently delete clips in batches of 20 (`POST /api/clips/delete/`) |
+| `--format {mp3,m4a,wav}` | Download audio format for `--download` (default: `mp3`) |
+| `-o, --out DIR` | Output directory for `--download` (default: `.`, auto-created) |
+| `--legacy-wav` | Force legacy `convert_wav` + `wav_file/` route (requires `--format wav`) |
+| `--force` | Bypass monthly quota guard on counted routes and overwrite existing files |
 | `--token TOKEN` | Suno Bearer JWT |
 | `--cookie COOKIE` | Suno browser `Cookie` header or raw `__client` JWT (exchanged via Clerk) |
 | `--cookie-file PATH` | Read Suno cookie string from a UTF-8 file |
-| `--dry-run` | Preview endpoints, batches, and JSON payloads without sending network writes |
+| `--dry-run` | Preview endpoints, routes, and JSON payloads without sending network requests |
 | `--json` | Print structured JSON output to stdout |
 
 ### Exit Codes & Offline Tests
 
 - **Exit `0`**: Succeeded (including `--dry-run` and `--help`).
-- **Exit `1`**: Missing credentials, Clerk/API error, rejected 3xx redirect, or partial batch failure during `--delete`.
-- **Exit `2`**: Invalid arguments, malformed clip ID, or unreadable `--cookie-file`.
+- **Exit `1`**: Missing credentials, quota guard refusal, audio verification failure, Clerk/API error, rejected 3xx redirect, or partial batch failure during `--delete`.
+- **Exit `2`**: Invalid arguments, malformed clip ID, incompatible option combination, or unreadable `--cookie-file`.
 
 ```bash
 python3 scripts/suno-music.py --help
