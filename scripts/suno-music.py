@@ -12,10 +12,11 @@ import re
 import struct
 import sys
 import time
+import urllib.request
 import uuid
 from contextlib import closing
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 API_BASE = "https://studio-api-prod.suno.com"
 AUTH_BASE = "https://auth.suno.com"
@@ -47,6 +48,7 @@ EMBEDDED_UUID_RE = re.compile(
     r"id=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
 )
 ICMT_ID_RE = re.compile(r"(?:^|[\s,;])id=([A-Za-z0-9._-]+)")
+URL_USERINFO_RE = re.compile(r"(https?://)([^/@\s]+)@")
 
 
 class SunoError(Exception):
@@ -358,21 +360,159 @@ def error_detail(raw):
     return text
 
 
+def _host_in_no_proxy(hostname, no_proxy_value):
+    if not hostname or not no_proxy_value:
+        return False
+    host = hostname.lower().rstrip(".")
+    for raw_entry in no_proxy_value.split(","):
+        entry = raw_entry.strip().lower()
+        if not entry:
+            continue
+        if entry == "*":
+            return True
+        if ":" in entry and not entry.startswith("["):
+            entry = entry.split(":", 1)[0]
+        entry = entry.lstrip(".").rstrip(".")
+        if not entry:
+            continue
+        if host == entry or host.endswith(f".{entry}"):
+            return True
+    return False
+
+
+def _should_bypass_proxy(hostname, proxies):
+    if not hostname:
+        return True
+    env_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    if _host_in_no_proxy(hostname, env_no_proxy):
+        return True
+    if isinstance(proxies, dict) and _host_in_no_proxy(hostname, proxies.get("no") or ""):
+        return True
+    try:
+        return bool(urllib.request.proxy_bypass(hostname))
+    except Exception:
+        return False
+
+
+def _parse_http_proxy_url(raw_proxy):
+    if not isinstance(raw_proxy, str):
+        return None
+    text = raw_proxy.strip()
+    if not text:
+        return None
+    if "://" not in text:
+        text = f"http://{text}"
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None
+    return parsed
+
+
+def resolve_proxy_for_url(url):
+    """Resolve an HTTP(S) proxy URL via env vars or system config, honoring bypass rules."""
+    if not url.scheme or not url.hostname:
+        return None
+    raw_proxies = urllib.request.getproxies() or {}
+    proxies = {
+        str(k).lower(): v
+        for k, v in raw_proxies.items()
+        if isinstance(v, str) and v.strip()
+    }
+    if not proxies or _should_bypass_proxy(url.hostname, proxies):
+        return None
+
+    scheme = url.scheme.lower()
+    for key in (scheme, "all"):
+        candidate = _parse_http_proxy_url(proxies.get(key))
+        if candidate is not None:
+            return candidate
+    return None
+
+
+def _proxy_auth_and_secrets(proxy_url):
+    if proxy_url is None or (proxy_url.username is None and proxy_url.password is None):
+        return {}, set()
+    raw_user = proxy_url.username or ""
+    raw_pass = proxy_url.password or ""
+    user = unquote(raw_user)
+    password = unquote(raw_pass)
+    encoded = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    auth_value = f"Basic {encoded}"
+    secrets = {
+        item
+        for item in (
+            raw_pass,
+            password,
+            f"{raw_user}:{raw_pass}",
+            f"{user}:{password}",
+            encoded,
+            auth_value,
+        )
+        if item
+    }
+    return {"Proxy-Authorization": auth_value}, secrets
+
+
+def _open_http_connection(url, headers, *, timeout=TIMEOUT):
+    """Build a direct or proxied HTTP(S) connection, request target, headers, and proxy secrets."""
+    proxy = resolve_proxy_for_url(url)
+    proxy_auth, proxy_secrets = _proxy_auth_and_secrets(proxy)
+    req_headers = dict(headers)
+
+    if proxy is None:
+        conn_cls = (
+            http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+        )
+        conn = conn_cls(url.hostname, url.port, timeout=timeout)
+        target = (url.path or "/") + (f"?{url.query}" if url.query else "")
+        return conn, target, req_headers, proxy_secrets
+
+    proxy_port = proxy.port if proxy.port is not None else (443 if proxy.scheme == "https" else 80)
+    try:
+        if url.scheme == "https":
+            conn = http.client.HTTPSConnection(proxy.hostname, proxy_port, timeout=timeout)
+            if proxy_auth:
+                conn.set_tunnel(url.hostname, url.port or 443, headers=proxy_auth)
+            else:
+                conn.set_tunnel(url.hostname, url.port or 443)
+            target = (url.path or "/") + (f"?{url.query}" if url.query else "")
+            return conn, target, req_headers, proxy_secrets
+
+        conn = http.client.HTTPConnection(proxy.hostname, proxy_port, timeout=timeout)
+        if proxy_auth:
+            req_headers.update(proxy_auth)
+        return conn, url.geturl(), req_headers, proxy_secrets
+    except (OSError, http.client.HTTPException) as exc:
+        if proxy_secrets:
+            raise SunoError(redact_secrets(str(exc), proxy_secrets)) from exc
+        raise
+
+
 def _http_exchange(method, url, headers, body=None, *, timeout=TIMEOUT):
     """Send a single HTTP(S) request without automatic redirects or retries."""
-    conn_cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-    target = url.path + (f"?{url.query}" if url.query else "")
-    with closing(conn_cls(url.hostname, url.port, timeout=timeout)) as conn:
-        conn.request(method, target, body=body, headers=headers)
-        with conn.getresponse() as response:
-            raw = response.read(1_048_576)
-            status = response.status
-            request_id = (
-                response.getheader("x-request-id")
-                or response.getheader("request-id")
-                or response.getheader("cf-ray")
-            )
-            location = response.getheader("Location")
+    conn, target, req_headers, proxy_secrets = _open_http_connection(
+        url, headers, timeout=timeout
+    )
+    try:
+        with closing(conn):
+            conn.request(method, target, body=body, headers=req_headers)
+            with conn.getresponse() as response:
+                raw = response.read(1_048_576)
+                status = response.status
+                request_id = (
+                    response.getheader("x-request-id")
+                    or response.getheader("request-id")
+                    or response.getheader("cf-ray")
+                )
+                location = response.getheader("Location")
+    except (OSError, http.client.HTTPException) as exc:
+        if proxy_secrets:
+            raise SunoError(redact_secrets(str(exc), proxy_secrets)) from exc
+        raise
 
     context = f"HTTP {status}"
     if request_id:
@@ -381,7 +521,15 @@ def _http_exchange(method, url, headers, body=None, *, timeout=TIMEOUT):
     if 300 <= status < 400:
         target_info = f" to {location}" if location else ""
         raise SunoError(
-            f"{context} redirect{target_info} was not followed (automatic redirects are disabled)"
+            redact_secrets(
+                f"{context} redirect{target_info} was not followed "
+                "(automatic redirects are disabled)",
+                proxy_secrets,
+            )
+        )
+    if proxy_secrets and not 200 <= status < 300 and raw:
+        raw = redact_secrets(raw.decode("utf-8-sig", errors="replace"), proxy_secrets).encode(
+            "utf-8"
         )
     return status, raw, context, request_id
 
@@ -877,34 +1025,46 @@ def stream_signed_download(url_str, part_path, *, timeout=TRANSFER_TIMEOUT):
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         raise SunoError(f"Invalid signed download URL scheme or host: {parsed.scheme or '(none)'}")
 
-    conn_cls = (
-        http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn, target, req_headers, proxy_secrets = _open_http_connection(
+        parsed, download_headers(), timeout=timeout
     )
-    target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-    with closing(conn_cls(parsed.hostname, parsed.port, timeout=timeout)) as conn:
-        conn.request("GET", target, headers=download_headers())
-        with conn.getresponse() as response:
-            status = response.status
-            location = response.getheader("Location")
-            if 300 <= status < 400:
-                target_info = f" to {location}" if location else ""
-                raise SunoError(
-                    f"Download HTTP {status} redirect{target_info} was not followed "
-                    "(automatic redirects are disabled)"
-                )
-            if not 200 <= status < 300:
-                raw = response.read(4096)
-                raise SunoError(f"Download HTTP {status} {error_detail(raw)}")
+    try:
+        with closing(conn):
+            conn.request("GET", target, headers=req_headers)
+            with conn.getresponse() as response:
+                status = response.status
+                location = response.getheader("Location")
+                if 300 <= status < 400:
+                    target_info = f" to {location}" if location else ""
+                    raise SunoError(
+                        redact_secrets(
+                            f"Download HTTP {status} redirect{target_info} was not followed "
+                            "(automatic redirects are disabled)",
+                            proxy_secrets,
+                        )
+                    )
+                if not 200 <= status < 300:
+                    raw = response.read(4096)
+                    raise SunoError(
+                        redact_secrets(
+                            f"Download HTTP {status} {error_detail(raw)}",
+                            proxy_secrets,
+                        )
+                    )
 
-            written = 0
-            with part_path.open("wb") as handle:
-                while True:
-                    chunk = response.read(STREAM_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-                    written += len(chunk)
-            return written
+                written = 0
+                with part_path.open("wb") as handle:
+                    while True:
+                        chunk = response.read(STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        written += len(chunk)
+                return written
+    except (OSError, http.client.HTTPException) as exc:
+        if proxy_secrets:
+            raise SunoError(redact_secrets(str(exc), proxy_secrets)) from exc
+        raise
 
 
 def build_plan(args):
@@ -1306,7 +1466,7 @@ def execute_delete(args, token, auth_mode):
 
 
 def redact_secrets(text, secrets):
-    result = text
+    result = URL_USERINFO_RE.sub(r"\1***@", text)
     for secret in sorted(secrets, key=len, reverse=True):
         if secret:
             result = result.replace(secret, "***")

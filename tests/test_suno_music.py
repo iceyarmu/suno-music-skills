@@ -1,5 +1,6 @@
 """Offline unit tests using real HTTPResponse parsing without external network calls."""
 
+import base64
 import http.client
 import importlib.util
 import io
@@ -8,6 +9,7 @@ import os
 import struct
 import tempfile
 import unittest
+import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -106,6 +108,14 @@ class FakeConnectionRecorder:
     def factory(self, scheme):
         def _connect(host, port=None, timeout=None):
             conn = Mock()
+            tunnel_state = {"value": None}
+
+            def _set_tunnel(tunnel_host, tunnel_port=None, headers=None):
+                tunnel_state["value"] = {
+                    "host": tunnel_host,
+                    "port": tunnel_port,
+                    "headers": dict(headers or {}),
+                }
 
             def _request(method, target, body=None, headers=None):
                 self.calls.append(
@@ -114,6 +124,7 @@ class FakeConnectionRecorder:
                         "host": host,
                         "port": port,
                         "timeout": timeout,
+                        "tunnel": tunnel_state["value"],
                         "method": method,
                         "target": target,
                         "body": body,
@@ -129,6 +140,7 @@ class FakeConnectionRecorder:
                     raise outcome
                 return outcome
 
+            conn.set_tunnel.side_effect = _set_tunnel
             conn.request.side_effect = _request
             conn.getresponse.side_effect = _getresponse
             return conn
@@ -142,7 +154,7 @@ class SunoMusicTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
-    def invoke(self, *argv, outcomes=None, env=None):
+    def invoke(self, *argv, outcomes=None, env=None, proxies=None, proxy_bypass=False):
         recorder = FakeConnectionRecorder(outcomes or [])
         for outcome in outcomes or []:
             if isinstance(outcome, http.client.HTTPResponse):
@@ -152,8 +164,30 @@ class SunoMusicTests(unittest.TestCase):
             patch.object(http.client, "HTTPSConnection", side_effect=recorder.factory("https")),
             patch.object(http.client, "HTTPConnection", side_effect=recorder.factory("http")),
         ]
+        if proxies == "env":
+            patches.append(
+                patch.object(
+                    urllib.request,
+                    "getproxies",
+                    side_effect=urllib.request.getproxies_environment,
+                )
+            )
+        elif proxies is not None:
+            patches.append(patch.object(urllib.request, "getproxies", return_value=dict(proxies)))
+        else:
+            patches.append(patch.object(urllib.request, "getproxies", return_value={}))
+
+        if callable(proxy_bypass):
+            patches.append(patch.object(urllib.request, "proxy_bypass", side_effect=proxy_bypass))
+        else:
+            patches.append(
+                patch.object(urllib.request, "proxy_bypass", return_value=bool(proxy_bypass))
+            )
+
         if env is not None:
             patches.append(patch.dict(os.environ, env, clear=True))
+        else:
+            patches.append(patch.dict(os.environ, {}, clear=True))
 
         for p in patches:
             p.start()
@@ -1237,6 +1271,219 @@ class SunoMusicTests(unittest.TestCase):
         self.assertEqual(report["skipped_ids"], [CLIP_UUID_1])
         self.assertEqual(report["downloaded_ids"], [])
         self.assertFalse(report["clips"][0]["quota_consumed"])
+
+    def test_https_proxy_uses_tunnel_for_api_and_s3_download(self):
+        out_dir = self.root / "proxied-download"
+        mp3_payload = make_mp3_bytes(id3=True)
+        signed_url = f"https://{S3_HOST}/studio/uploads/{CLIP_UUID_1}.mp3?Signature=abc"
+
+        code = self.invoke(
+            "--download",
+            CLIP_UUID_1,
+            "--out",
+            str(out_dir),
+            "--token",
+            TEST_TOKEN,
+            "--json",
+            proxies={
+                "https": "http://127.0.0.1:1087",
+                "http": "http://127.0.0.1:1087",
+                "socks": "socks5://127.0.0.1:1086",
+            },
+            outcomes=[
+                make_http_response(make_billing_payload(has_studio=True)),
+                make_http_response({"title": "Proxied Song", "metadata": {"duration": 120.0}}),
+                make_http_response({"ok": True, "status": "ready", "download_url": signed_url}),
+                make_http_response(mp3_payload, headers={"Content-Type": "audio/mpeg"}),
+            ],
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.calls), 4)
+        for api_call in self.calls[:3]:
+            self.assertEqual(api_call["scheme"], "https")
+            self.assertEqual(api_call["host"], "127.0.0.1")
+            self.assertEqual(api_call["port"], 1087)
+            self.assertEqual(
+                api_call["tunnel"],
+                {"host": "studio-api-prod.suno.com", "port": 443, "headers": {}},
+            )
+
+        s3_call = self.calls[3]
+        self.assertEqual(s3_call["scheme"], "https")
+        self.assertEqual(s3_call["host"], "127.0.0.1")
+        self.assertEqual(s3_call["port"], 1087)
+        self.assertEqual(
+            s3_call["tunnel"],
+            {"host": S3_HOST, "port": 443, "headers": {}},
+        )
+        self.assertEqual(s3_call["target"], f"/studio/uploads/{CLIP_UUID_1}.mp3?Signature=abc")
+        self.assertNotIn("Authorization", s3_call["headers"])
+        self.assertNotIn("Cookie", s3_call["headers"])
+        self.assertNotIn("Browser-Token", s3_call["headers"])
+        self.assertNotIn("Device-Id", s3_call["headers"])
+        self.assertNotIn("Proxy-Authorization", s3_call["headers"])
+        self.assertTrue((out_dir / f"Proxied Song - {CLIP_UUID_1[:8]}.mp3").exists())
+
+    def test_proxy_env_no_proxy_bypass_and_all_proxy_handling(self):
+        # 1. HTTPS_PROXY env var routes via tunnel
+        code1 = self.invoke(
+            "--trash",
+            "clip-p1",
+            "--token",
+            TEST_TOKEN,
+            proxies="env",
+            env={"HTTPS_PROXY": "http://127.0.0.1:1087"},
+            outcomes=[make_http_response({"ids": ["clip-p1"], "is_trashed": True})],
+        )
+        self.assertEqual(code1, 0)
+        self.assertEqual(self.calls[0]["host"], "127.0.0.1")
+        self.assertEqual(self.calls[0]["port"], 1087)
+        self.assertEqual(
+            self.calls[0]["tunnel"],
+            {"host": "studio-api-prod.suno.com", "port": 443, "headers": {}},
+        )
+
+        # 2. NO_PROXY env var bypasses proxy and connects directly
+        code2 = self.invoke(
+            "--trash",
+            "clip-p2",
+            "--token",
+            TEST_TOKEN,
+            proxies="env",
+            env={"HTTPS_PROXY": "http://127.0.0.1:1087", "NO_PROXY": "localhost, .suno.com"},
+            outcomes=[make_http_response({"ids": ["clip-p2"], "is_trashed": True})],
+        )
+        self.assertEqual(code2, 0)
+        self.assertEqual(self.calls[0]["host"], "studio-api-prod.suno.com")
+        self.assertIsNone(self.calls[0]["tunnel"])
+
+        # 3. urllib.request.proxy_bypass returning True bypasses system proxy
+        code3 = self.invoke(
+            "--trash",
+            "clip-p3",
+            "--token",
+            TEST_TOKEN,
+            proxies={"https": "http://127.0.0.1:1087"},
+            proxy_bypass=lambda host: host == "studio-api-prod.suno.com",
+            outcomes=[make_http_response({"ids": ["clip-p3"], "is_trashed": True})],
+        )
+        self.assertEqual(code3, 0)
+        self.assertEqual(self.calls[0]["host"], "studio-api-prod.suno.com")
+        self.assertIsNone(self.calls[0]["tunnel"])
+
+        # 4. ALL_PROXY with non-HTTP socks5 scheme is ignored (connects directly)
+        code4 = self.invoke(
+            "--trash",
+            "clip-p4",
+            "--token",
+            TEST_TOKEN,
+            proxies="env",
+            env={"ALL_PROXY": "socks5://127.0.0.1:1086"},
+            outcomes=[make_http_response({"ids": ["clip-p4"], "is_trashed": True})],
+        )
+        self.assertEqual(code4, 0)
+        self.assertEqual(self.calls[0]["host"], "studio-api-prod.suno.com")
+        self.assertIsNone(self.calls[0]["tunnel"])
+
+        # 5. ALL_PROXY with HTTP scheme works as fallback when HTTPS_PROXY is absent
+        code5 = self.invoke(
+            "--trash",
+            "clip-p5",
+            "--token",
+            TEST_TOKEN,
+            proxies="env",
+            env={"ALL_PROXY": "http://127.0.0.1:8888"},
+            outcomes=[make_http_response({"ids": ["clip-p5"], "is_trashed": True})],
+        )
+        self.assertEqual(code5, 0)
+        self.assertEqual(self.calls[0]["host"], "127.0.0.1")
+        self.assertEqual(self.calls[0]["port"], 8888)
+        self.assertEqual(
+            self.calls[0]["tunnel"],
+            {"host": "studio-api-prod.suno.com", "port": 443, "headers": {}},
+        )
+
+    def test_http_proxy_absolute_url_and_proxy_auth_redaction(self):
+        proxy_pass = "proxysecret99"
+        encoded_auth = base64.b64encode(f"alice:{proxy_pass}".encode("utf-8")).decode("ascii")
+        expected_auth = f"Basic {encoded_auth}"
+
+        # 1. HTTP target via HTTP proxy sends absolute URL + Proxy-Authorization
+        http_s3_url = f"http://{S3_HOST}/bucket/{CLIP_UUID_1}.mp3?sig=1"
+        mp3_payload = make_mp3_bytes(id3=True)
+        out_dir = self.root / "http-proxy-s3"
+        code_http = self.invoke(
+            "--download",
+            CLIP_UUID_1,
+            "--out",
+            str(out_dir),
+            "--token",
+            TEST_TOKEN,
+            proxies={
+                "https": f"http://alice:{proxy_pass}@127.0.0.1:1087",
+                "http": f"http://alice:{proxy_pass}@127.0.0.1:1087",
+            },
+            outcomes=[
+                make_http_response(make_billing_payload(has_studio=True)),
+                make_http_response({"title": "HTTP S3 Track"}),
+                make_http_response({"ok": True, "status": "ready", "download_url": http_s3_url}),
+                make_http_response(mp3_payload, headers={"Content-Type": "audio/mpeg"}),
+            ],
+        )
+        self.assertEqual(code_http, 0)
+        # HTTPS API calls place Proxy-Authorization ONLY in set_tunnel headers
+        api_call = self.calls[0]
+        self.assertEqual(api_call["tunnel"]["headers"]["Proxy-Authorization"], expected_auth)
+        self.assertNotIn("Proxy-Authorization", api_call["headers"])
+        # HTTP S3 download sends absolute URL + Proxy-Authorization and NO Suno auth headers
+        s3_http_call = self.calls[3]
+        self.assertEqual(s3_http_call["scheme"], "http")
+        self.assertEqual(s3_http_call["host"], "127.0.0.1")
+        self.assertEqual(s3_http_call["port"], 1087)
+        self.assertIsNone(s3_http_call["tunnel"])
+        self.assertEqual(s3_http_call["target"], http_s3_url)
+        self.assertEqual(s3_http_call["headers"]["Proxy-Authorization"], expected_auth)
+        self.assertNotIn("Authorization", s3_http_call["headers"])
+        self.assertNotIn("Cookie", s3_http_call["headers"])
+
+        # 2. Proxy credentials in connection errors and HTTP 407 responses are redacted
+        code_err = self.invoke(
+            "--trash",
+            "clip-err",
+            "--token",
+            TEST_TOKEN,
+            proxies={"https": f"http://alice:{proxy_pass}@127.0.0.1:1087"},
+            outcomes=[
+                OSError(
+                    f"tunnel failed via http://alice:{proxy_pass}@127.0.0.1:1087 "
+                    f"with {expected_auth}"
+                )
+            ],
+        )
+        self.assertEqual(code_err, 1)
+        self.assertNotIn(proxy_pass, self.stderr)
+        self.assertNotIn(encoded_auth, self.stderr)
+        self.assertIn("***", self.stderr)
+
+        code_407 = self.invoke(
+            "--trash",
+            "clip-407",
+            "--token",
+            TEST_TOKEN,
+            proxies={"https": f"http://alice:{proxy_pass}@127.0.0.1:1087"},
+            outcomes=[
+                make_http_response(
+                    {"detail": f"Proxy auth rejected for alice:{proxy_pass} ({expected_auth})"},
+                    status=407,
+                )
+            ],
+        )
+        self.assertEqual(code_407, 1)
+        self.assertNotIn(proxy_pass, self.stderr)
+        self.assertNotIn(encoded_auth, self.stderr)
+        self.assertIn("HTTP 407", self.stderr)
+        self.assertIn("***", self.stderr)
 
 
 if __name__ == "__main__":
