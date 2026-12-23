@@ -111,17 +111,22 @@ Agents follow [SKILL.md](SKILL.md):
   - **Default generation pipeline**: Auto-cleanup (`--delete`) applies **only** to newly generated clips from the current run whose local `.mp3` download succeeded and passed verification (`downloaded_ids`), unless the user asks to retain cloud copies or use Trash.
   - **Pre-existing library clips**: Never run `--trash` or `--delete` without explicit user instruction. `--trash` (`POST /api/gen/trash`, `trash: true`) is **reversible** (recover via `--restore`); `--delete` (`POST /api/clips/delete/`, `{"ids": [...]}`) is **permanent and irreversible**.
   - **Download failure safeguard**: Never delete any clip that failed download, failed verification, or was blocked by the counted-route guard.
-- **No `.env` storage**: Credentials are never read from or written to `.env` files. Pass a short-lived `--token` or `--cookie` / `--cookie-file` extracted directly from your active `suno.com` browser session.
+- **No `.env` storage & safe local cookie file**: Credentials are never read from or written to `.env` files, never committed to Git, and never echoed in stdout/stderr/JSON. You can pass `--token` or `--cookie` / `--cookie-file`, or let the CLI automatically read `~/.config/suno-cookie.txt` (`0600`) when no auth flag is provided. Validated new cookies and Clerk `Set-Cookie` `__client` rotations are atomically written back to `~/.config/suno-cookie.txt` (`0600`) **only after** Clerk returns a valid JWT; invalid cookies never overwrite an existing file.
 - **Safe HTTP behavior**: Automatic HTTP redirects are disabled, write requests are never blindly retried on ambiguous errors, and tokens/cookies are redacted from error output.
 - **20-clip safe batching**: When `--delete` receives more than 20 clip IDs, it chunks requests into batches of 20 (`BATCH_SIZE = 20`). If any batch fails, it stops immediately and reports `deleted_ids`, the failed batch + error, and `not_attempted_ids`.
 
 ### Authentication & Commands
 
-- `--token <JWT>`: Suno Bearer JWT (e.g., from `Authorization: Bearer ...` sent to `studio-api-prod.suno.com` in your open `suno.com` tab).
-- `--cookie <COOKIE>` or `--cookie-file <PATH>`: A browser `Cookie` header containing `__client=...`, or the raw `__client` JWT value (exchanged automatically via Clerk at `auth.suno.com`).
+Credentials are resolved in priority order (never read/written in `--dry-run`, and `.env` is never touched):
+1. `--token <JWT>`: Suno Bearer JWT (e.g., from `Authorization: Bearer ...` sent to `studio-api-prod.suno.com` in your open `suno.com` tab). Used directly without reading or modifying `~/.config/suno-cookie.txt`.
+2. `--cookie <COOKIE>` or `--cookie-file <PATH>`: A browser `Cookie` header containing `__client=...`, or the raw `__client` JWT value (exchanged automatically via Clerk at `auth.suno.com`). Once Clerk exchange succeeds, the validated cookie is atomically saved to `~/.config/suno-cookie.txt` (`0600`, creating parent directory with `0700` if needed) whenever missing or changed; failed exchanges never overwrite an existing file.
+3. **Default fallback (`~/.config/suno-cookie.txt`)**: When `--token`, `--cookie`, and `--cookie-file` are omitted, the CLI automatically reads `~/.config/suno-cookie.txt` (UTF-8) for Clerk exchange. If Clerk rotates `__client` via `Set-Cookie` response headers and exchange succeeds, the updated `__client` is atomically written back with `0600` permissions (write-back permission errors warn to stderr without interrupting the succeeded command).
 
 ```bash
-# Download MP3 (default format) into ./downloads
+# Download MP3 (default format) into ./downloads using ~/.config/suno-cookie.txt automatically
+python3 scripts/suno-music.py --download <clip_id_1> <clip_id_2> --out ./downloads
+
+# Or authenticate with an explicit Bearer JWT
 python3 scripts/suno-music.py --download <clip_id_1> <clip_id_2> --out ./downloads --token <jwt>
 
 # Download lossless WAV (auto Studio route when available, else Legacy WAV)
@@ -164,7 +169,7 @@ python3 scripts/suno-music.py --delete <clip_id_1> <clip_id_2> --dry-run --json
 | `--force` | Allow counted non-Studio routes (bypassing quota guard) and overwrite existing files |
 | `--token TOKEN` | Suno Bearer JWT |
 | `--cookie COOKIE` | Suno browser `Cookie` header or raw `__client` JWT (exchanged via Clerk) |
-| `--cookie-file PATH` | Read Suno cookie string from a UTF-8 file |
+| `--cookie-file PATH` | Read Suno cookie string from a UTF-8 file (default fallback: `~/.config/suno-cookie.txt`) |
 | `--dry-run` | Preview endpoints, routes, and JSON payloads without sending network requests |
 | `--json` | Print structured JSON output to stdout |
 

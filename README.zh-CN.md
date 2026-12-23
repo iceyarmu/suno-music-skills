@@ -112,17 +112,22 @@ Agent 会严格遵守 [SKILL.md](SKILL.md)：
   - `--trash`（`POST /api/gen/trash`，请求体 `{"clip_ids": [...], "trash": true}`）为**可逆**软删除，可随时用 `--restore`（`"trash": false`）恢复。
   - `--delete`（`POST /api/clips/delete/`，请求体 `{"ids": [...]}`）为**不可撤销**的永久删除，执行后无法找回。
 - **下载失败兜底**：任何 `clip_id` 若下载失败、格式校验失败或被非 Studio 配额门禁拦截，**严禁**对其执行 `--delete`，必须保留云端副本并向用户报错。
-- **不存 `.env`**：脚本不读取也不写入 `.env`，直接接收从当前已打开 `suno.com` 浏览器会话提取的 `--token` 或 `--cookie` / `--cookie-file`。
+- **不存 `.env` 与安全默认 Cookie 文件**：脚本绝不读写 `.env`，凭据绝不入仓，也绝不在 stdout / stderr / JSON 中回显。支持显式传入 `--token`、`--cookie` / `--cookie-file`，或在省略认证参数时自动读取本机 `~/.config/suno-cookie.txt`（`0600`）。仅在 Clerk 换票成功返回有效 JWT 后，才会将新传入的 Cookie 或 Clerk `Set-Cookie` 轮转后的新 `__client` 以 `0600` 权限原子回写至 `~/.config/suno-cookie.txt`；换票失败绝不覆盖或清空原有文件。
 - **安全 HTTP 实践**：禁用自动 HTTP 重定向，写请求遇到不确定错误绝不盲目重试，错误输出自动脱敏隐藏 Token 与 Cookie。
 - **20 首安全分片**：`--delete` 传入超过 20 个 clip ID 时自动按每批 20 首（`BATCH_SIZE = 20`）分片；任一批次失败立即中止并汇报 `deleted_ids`、失败批次与错误详情以及 `not_attempted_ids`。
 
 ### 鉴权方式与常用命令
 
-- `--token <JWT>`：Suno Bearer JWT（例如从当前打开的 `suno.com` 标签页发往 `studio-api-prod.suno.com` 的请求头 `Authorization: Bearer ...` 中提取）。
-- `--cookie <COOKIE>` 或 `--cookie-file <PATH>`：包含 `__client=...` 的浏览器 `Cookie` 头，或裸 `__client` JWT 值（脚本自动通过 Clerk `auth.suno.com` 换取短期 Bearer JWT）。
+凭据按以下优先级解析（`--dry-run` 跳过鉴权且不读写 `~/.config/suno-cookie.txt`，绝不读写 `.env`）：
+1. `--token <JWT>`：Suno Bearer JWT（例如从当前打开的 `suno.com` 标签页发往 `studio-api-prod.suno.com` 的请求头 `Authorization: Bearer ...` 中提取），直接使用且不读写 `~/.config/suno-cookie.txt`。
+2. `--cookie <COOKIE>` 或 `--cookie-file <PATH>`：包含 `__client=...` 的浏览器 `Cookie` 头，或裸 `__client` JWT 值（脚本自动通过 Clerk `auth.suno.com` 换取短期 Bearer JWT）。**仅在 Clerk 换票验证成功后**，若默认文件缺失或归一化内容有变化，自动以 `0600` 权限原子回写到 `~/.config/suno-cookie.txt`（父目录不存在时以 `0700` 创建）；换票失败绝不覆盖原文件。
+3. **默认自动查找（`~/.config/suno-cookie.txt`）**：未传 `--token` / `--cookie` / `--cookie-file` 时自动读取 `~/.config/suno-cookie.txt`（UTF-8）换票；若 Clerk 响应头中的 `Set-Cookie` 返回了轮转后的新 `__client` 且换票成功，同样自动以 `0600` 权限原子写回（若文件系统只读/无权限写回，仅向 stderr 输出不含密钥的警告，不中断已成功的业务操作）。
 
 ```bash
-# 下载 MP3（默认格式）到 ./downloads
+# 省略鉴权参数，自动使用 ~/.config/suno-cookie.txt 下载 MP3（默认格式）到 ./downloads
+python3 scripts/suno-music.py --download <clip_id_1> <clip_id_2> --out ./downloads
+
+# 或显式传入 Bearer JWT 下载 MP3 到 ./downloads
 python3 scripts/suno-music.py --download <clip_id_1> <clip_id_2> --out ./downloads --token <jwt>
 
 # 下载无损 WAV（有 Studio 权限自动走 Studio 路由，否则回退 Legacy）
@@ -165,7 +170,7 @@ python3 scripts/suno-music.py --delete <clip_id_1> <clip_id_2> --dry-run --json
 | `--force` | 允许走计费的非 Studio 路由（绕过配额保护），并允许覆盖已存在的同名文件 |
 | `--token TOKEN` | Suno Bearer JWT |
 | `--cookie COOKIE` | 包含 `__client` 的浏览器 `Cookie` 头或裸 `__client` JWT（经 Clerk 换取 JWT） |
-| `--cookie-file PATH` | 从 UTF-8 文件读取 Cookie 字符串 |
+| `--cookie-file PATH` | 从 UTF-8 文件读取 Cookie 字符串（省略认证参数时默认回退读取 `~/.config/suno-cookie.txt`） |
 | `--dry-run` | 预览端点、路由与 JSON 请求体，不发起网络请求 |
 | `--json` | 将结构化 JSON 输出到标准输出 |
 

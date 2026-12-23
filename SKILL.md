@@ -20,8 +20,8 @@ Unless the user explicitly requests a different workflow (e.g., *"keep in cloud"
    - Complete songwriting/prompt prep and preflight (`account-usage`), present settings and estimated song-credit cost, and get explicit user approval before spending credits.
    - Generate via `audio-create` → poll `audio-wait(until: "complete")` to collect the newly generated `clip_id` list.
 2. **Download MP3 Locally Without Consuming Download Quota (`scripts/suno-music.py --download`)**
-   - Automatically extract a short-lived Bearer JWT (`--token`) or `__client` Cookie (`--cookie` / `--cookie-file`) from the user's open signed-in `suno.com` browser session (never read/write `.env`).
-   - Run `python3 scripts/suno-music.py --download <clip_ids...> --out ./downloads --token <JWT> --json` (default `--format mp3`).
+   - Uses `~/.config/suno-cookie.txt` automatically if present and non-empty (exchanged via Clerk, never reads/writes `.env`), or accepts a short-lived Bearer JWT (`--token`) or `__client` Cookie (`--cookie` / `--cookie-file`) extracted from the user's open signed-in `suno.com` browser session.
+   - Run `python3 scripts/suno-music.py --download <clip_ids...> --out ./downloads --json` (or pass `--token <JWT>` / `--cookie-file <path>`; default `--format mp3`).
    - On accounts with `studio` access, this automatically uses `GET /api/studio/clip/{id}/download?format=mp3` directly on plain workspace clips — **no Studio project required and zero monthly download quota consumed** (`route: "studio"`, `quota_consumed: false`).
    - **Quota protection**: If the account lacks `studio` access, the CLI **refuses by default** (exit `1`, `status: "blocked"`, `reason: "counted_route_requires_force"`, `quota_consumed: false`) instead of silently falling back to a counted route (`web` / `legacy`). Stop immediately, inform the user that downloading would consume monthly download allowance, wait for explicit approval before re-running with `--force`, and **do not delete** cloud clips while blocked.
 3. **Permanently Delete Verified Cloud Copies (`scripts/suno-music.py --delete`)**
@@ -104,24 +104,28 @@ All audio downloads (`--download`, defaulting to `mp3` and supporting `m4a` and 
   - `--delete` (`POST /api/clips/delete/`) is **permanent and irreversible**. If the user vaguely says "delete this" for existing library clips without specifying permanent deletion, clarify whether `--trash` is preferred before running `--delete`.
 - **Tier 3 — Download failure & quota-block safeguard**: If **any** clip fails download, fails format verification, or is blocked by the non-Studio counted-route guard, **never** run `--delete` on that clip ID — keep the cloud copy intact and report the error and untouched `clip_id` to the user.
 - **Confirm before consuming monthly download quota**: Never pass `--force` to bypass the non-Studio counted-route guard without first informing the user and getting explicit approval.
-- **Never persist or echo secrets**: Never write tokens or cookies into `.env`, repo files, logs, or chat replies.
+- **Never commit, `.env`-store, or echo secrets**: Never read or write `.env`, never commit credentials to any repository, and never print or echo raw tokens or cookies in logs, JSON, or chat replies. User-owned `~/.config/suno-cookie.txt` (`0600`, outside the repo) is the only optional local cookie path, written atomically only after Clerk validation succeeds.
 - **No blind retries on write errors**: If `--delete` fails partway through batches, stop immediately and report `deleted_ids`, the failed batch + error, and `not_attempted_ids`.
 
-### Obtaining Browser Credentials Automatically
-When the user has an open signed-in `suno.com` browser session, extract credentials directly via browser tools and pass them on the CLI:
-1. **Preferred (`--token`)**: Read `Authorization: Bearer <JWT>` from a request to `studio-api-prod.suno.com` (or active session short-lived JWT) in the open `suno.com` tab.
-2. **Fallback (`--cookie` / `--cookie-file`)**: Read the `__client` cookie (or full `Cookie` header) from `auth.suno.com` / `suno.com`. If long, write to a temporary file outside the repo, pass `--cookie-file <tmp>`, and delete the temp file immediately after execution. The script exchanges `__client` via Clerk (`auth.suno.com`) automatically.
-3. If no signed-in `suno.com` session is available, ask the user to sign in or supply a one-time token/cookie.
+### Credential Lookup, Browser Extraction & Default Cookie File
+`scripts/suno-music.py` resolves credentials in strict priority order (skipped entirely in `--dry-run`, which never reads/writes `~/.config/suno-cookie.txt` or makes network calls):
+1. **Explicit `--token <JWT>`**: Highest priority; used directly without reading or modifying `~/.config/suno-cookie.txt`. Read `Authorization: Bearer <JWT>` from a `studio-api-prod.suno.com` request in the open `suno.com` tab.
+2. **Explicit `--cookie` / `--cookie-file <PATH>`**: Read the `__client` cookie (or full `Cookie` header) from `auth.suno.com` / `suno.com` and exchange via Clerk (`auth.suno.com`). Only **after** Clerk returns a valid JWT, the normalized cookie is atomically saved to `~/.config/suno-cookie.txt` (`0600`, parent dir `0700` if created) if missing or changed; failed/invalid cookies never overwrite an existing file.
+3. **Automatic fallback (`~/.config/suno-cookie.txt`)**: When no auth flags are passed, the script automatically reads `~/.config/suno-cookie.txt` (UTF-8) for Clerk exchange. If Clerk rotates `__client` via `Set-Cookie` response headers and exchange succeeds, the updated `__client` is atomically written back (`0600`).
+4. If `~/.config/suno-cookie.txt` is missing/expired and no signed-in `suno.com` browser session is available, ask the user to sign in or supply a fresh token/cookie (never store secrets in `.env` or the repo, and never echo raw credentials).
 
 ### Clip ID Preparation & Commands
 Pass plain clip IDs only (no URLs or spaces). If given `https://suno.com/song/<clip_id>`, strip the URL, query string, and fragment first. The script deduplicates IDs while preserving order.
 
 ```bash
-# Default pipeline Step 2: download MP3 without consuming monthly quota (Studio route)
+# Default pipeline Step 2: download MP3 without consuming monthly quota (auto-reads ~/.config/suno-cookie.txt if present)
+python3 scripts/suno-music.py --download <clip_id_1> <clip_id_2> --out ./downloads --json
+
+# Or pass an explicit short-lived browser JWT (never reads/modifies ~/.config/suno-cookie.txt)
 python3 scripts/suno-music.py --download <clip_id_1> <clip_id_2> --out ./downloads --token <jwt> --json
 
 # Default pipeline Step 3: permanently delete ONLY verified downloaded_ids from Step 2
-python3 scripts/suno-music.py --delete <verified_clip_id_1> <verified_clip_id_2> --token <jwt> --json
+python3 scripts/suno-music.py --delete <verified_clip_id_1> <verified_clip_id_2> --json
 
 # Download lossless WAV (Studio route when available; pass --force only after user approves counted fallback)
 python3 scripts/suno-music.py --download <clip_id_1> --format wav --out ./downloads --token <jwt>

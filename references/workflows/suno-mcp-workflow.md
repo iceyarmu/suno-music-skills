@@ -50,7 +50,7 @@ Show a concise summary before calling any create tool:
 ### Step D — Default Post-Generation Pipeline (Zero-Quota MP3 Download → Permanent Cloud Delete)
 Unless the user explicitly asked to keep the generated songs in the cloud, audition in the browser first, move them to Trash, or download WAV/M4A instead, immediately complete the local-delivery closed loop:
 
-1. **Extract browser session credentials**: Read a short-lived Bearer JWT (`--token`) or `__client` Cookie (`--cookie` / `--cookie-file`) from the user's open signed-in `suno.com` tab (never read/write `.env`).
+1. **Resolve credentials**: `scripts/suno-music.py` automatically reads `~/.config/suno-cookie.txt` (`0600`) when `--token` / `--cookie` / `--cookie-file` is omitted (and atomically writes back validated new cookies or Clerk-rotated `__client` values with `0600` permissions after Clerk exchange succeeds). Otherwise, extract a short-lived Bearer JWT (`--token`) or `__client` Cookie (`--cookie` / `--cookie-file`) from the user's open signed-in `suno.com` tab (never read/write `.env` or echo secrets).
 2. **Zero-quota local MP3 download**:
    ```bash
    python3 scripts/suno-music.py --download <clip_ids...> --out ./downloads --token <jwt> --json
@@ -161,7 +161,7 @@ Visuals require a paid plan and spend **Visuals credits**. Full details & measur
 ### Downloading Audio (`scripts/suno-music.py --download`)
 All audio downloads (`mp3`, `m4a`, and lossless `wav`) are routed through [../../scripts/suno-music.py](../../scripts/suno-music.py) `--download` instead of MCP `audio-download`:
 - **Default format is `mp3`**; pass `--format m4a` or `--format wav` (16-bit / 48 kHz stereo lossless) when needed, and `--out <dir>` to choose the output folder.
-- Authenticate with a short-lived Bearer JWT (`--token`) or `__client` Cookie (`--cookie` / `--cookie-file`) extracted from the user's open `suno.com` browser session (never read/write `.env`).
+- Authenticate with `--token` (highest priority, never reads/modifies `~/.config/suno-cookie.txt`), `--cookie` / `--cookie-file` (atomically persisted to `~/.config/suno-cookie.txt` at `0600` once Clerk validation succeeds), or omit auth flags to auto-read `~/.config/suno-cookie.txt` (with automatic `0600` write-back on Clerk `Set-Cookie` `__client` rotation; never read/write `.env`).
 - **Automatic route selection & quota protection** via `GET /api/billing/info/`:
   - **Studio route (default, zero monthly quota consumed)**: On accounts with `studio` feature (unless `--legacy-wav` is passed), polls `GET /api/studio/clip/{id}/download?format={mp3|m4a|wav}` every 3s (up to 4 min, 1–2s backoff on `rate_limited`) directly on plain workspace clips — no Studio project required (`route: "studio"`, `quota_consumed: false`).
   - **Non-Studio counted-route guard (blocked by default unless `--force`)**: When the account lacks `studio` access, `--download` refuses by default (exit `1`, `status: "blocked"`, `reason: "counted_route_requires_force"` or `"quota_exceeded"`, `quota_consumed: false`). Inform the user and pass `--force` only after explicit approval to proceed on counted routes (`route: "web"` via `GET /api/download/clip/{id}?format={mp3|m4a}`, or `route: "legacy"` via `POST /api/gen/{id}/convert_wav/` + 5s poll `GET /api/gen/{id}/wav_file/`; explicit `--format wav --legacy-wav` also checks remaining allowance unless `--force`).
@@ -205,4 +205,4 @@ Suno's official remote MCP server (`https://api.suno.com/mcp`) **does not provid
 - **Default generation pipeline**: Auto-run `--delete` on **newly generated, locally downloaded and verified** `clip_id`s from the current run (`downloaded_ids` from `--download --json`) unless the user asked to retain cloud copies or move them to Trash.
 - **Pre-existing library clips**: Never invoke `--trash` or `--delete` on existing library clips without explicit user instruction (and clarify `--trash` vs `--delete` if ambiguous).
 - **Download failure / quota block**: Never invoke `--delete` on any clip that failed download, failed format verification, or was blocked by the non-Studio counted-route guard.
-- **Credentials**: Extract a short-lived Bearer JWT (`--token`) or `__client` Cookie (`--cookie` / `--cookie-file`) directly from the user's open `suno.com` browser session; never read or write `.env` or persist secrets in the repo.
+- **Credentials**: Omit auth flags to auto-read `~/.config/suno-cookie.txt` (`0600`, atomically updated only after Clerk validation succeeds or on Clerk `Set-Cookie` `__client` rotation), or pass a short-lived Bearer JWT (`--token`) or `__client` Cookie (`--cookie` / `--cookie-file`) from the user's open `suno.com` browser session; never read/write `.env`, commit credentials to the repo, or echo raw secrets.

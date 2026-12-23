@@ -21,6 +21,7 @@ from urllib.parse import quote, unquote, urlsplit
 API_BASE = "https://studio-api-prod.suno.com"
 AUTH_BASE = "https://auth.suno.com"
 CLERK_JS_VERSION = "5.117.0"
+DEFAULT_COOKIE_FILE = Path.home() / ".config" / "suno-cookie.txt"
 BATCH_SIZE = 20
 TIMEOUT = 30.0
 TRANSFER_TIMEOUT = 600.0
@@ -127,7 +128,7 @@ def build_parser():
         "--cookie-file",
         type=Path,
         metavar="PATH",
-        help="Read Suno cookie string from a UTF-8 file",
+        help="Read Suno cookie string from a UTF-8 file (default fallback: ~/.config/suno-cookie.txt)",
     )
 
     parser.add_argument(
@@ -281,6 +282,194 @@ def normalize_cookie(raw_cookie):
     if not client_value:
         raise SunoError("Cookie must contain a non-empty __client value")
     return text, client_value
+
+
+def update_cookie_client(cookie_header, new_client_value):
+    ensure_header_safe(new_client_value, "Cookie")
+    parts = []
+    replaced = False
+    for raw_part in cookie_header.split(";"):
+        part = raw_part.strip()
+        if not part:
+            continue
+        name, sep, _ = part.partition("=")
+        if sep and name.strip() == "__client":
+            if not replaced:
+                parts.append(f"__client={new_client_value}")
+                replaced = True
+        else:
+            parts.append(part)
+    if not replaced:
+        parts.append(f"__client={new_client_value}")
+    return "; ".join(parts)
+
+
+def extract_rotated_client_cookie(response_headers, *, secrets=None):
+    """Extract the latest non-empty __client value from all Set-Cookie response headers."""
+    if response_headers is None:
+        return None
+    if hasattr(response_headers, "get_all"):
+        raw_cookies = response_headers.get_all("Set-Cookie") or []
+    elif isinstance(response_headers, dict):
+        value = response_headers.get("Set-Cookie") or response_headers.get("set-cookie")
+        raw_cookies = [value] if isinstance(value, str) else list(value or [])
+    else:
+        raw_cookies = []
+
+    rotated = None
+    for header_val in raw_cookies:
+        if not isinstance(header_val, str):
+            continue
+        segments = header_val.split(";")
+        first = segments[0].strip()
+        name, sep, value = first.partition("=")
+        if not sep or name.strip() != "__client":
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            value = value[1:-1].strip()
+        if not value or "\r" in value or "\n" in value:
+            continue
+
+        expired = False
+        for attr in segments[1:]:
+            attr_name, attr_sep, attr_val = attr.strip().partition("=")
+            if attr_sep and attr_name.strip().lower() == "max-age":
+                try:
+                    if int(attr_val.strip()) <= 0:
+                        expired = True
+                        break
+                except ValueError:
+                    pass
+        if expired:
+            continue
+
+        if secrets is not None:
+            secrets.add(value)
+        rotated = value
+    return rotated
+
+
+def write_cookie_file_atomic(path, cookie_value):
+    """Atomically write UTF-8 cookie content to path with 0600 permissions (0700 parent if created)."""
+    target = Path(path)
+    parent = target.parent
+    if not parent.exists():
+        parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+
+    payload = (cookie_value.strip() + "\n").encode("utf-8")
+    tmp_name = f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    tmp_path = parent / tmp_name
+    fd = None
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(tmp_path), flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _read_normalized_cookie_file(path, *, secrets=None):
+    """Best-effort read and normalize an existing cookie file; returns None if missing/invalid."""
+    target = Path(path)
+    if not target.exists():
+        return None
+    try:
+        raw = target.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not raw:
+        return None
+    if secrets is not None:
+        secrets.add(raw)
+    try:
+        normalized, client_token = normalize_cookie(raw)
+    except SunoError:
+        return None
+    if secrets is not None:
+        secrets.add(normalized)
+        secrets.add(client_token)
+    return normalized
+
+
+def read_default_cookie_file(*, secrets=None, path=None):
+    """Read DEFAULT_COOKIE_FILE when no explicit CLI credentials are supplied."""
+    target = DEFAULT_COOKIE_FILE if path is None else Path(path)
+    if not target.exists():
+        return None
+    try:
+        raw = target.read_text(encoding="utf-8-sig").strip()
+    except UnicodeDecodeError as exc:
+        raise SunoError(f"Default cookie file must be UTF-8 encoded: {target}") from exc
+    except OSError as exc:
+        raise SunoError(f"Failed to read default cookie file ({target}): {exc}") from exc
+    if not raw:
+        raise SunoError(
+            f"Default cookie file is empty ({target}): pass --token or --cookie / --cookie-file, "
+            "or save your browser __client cookie to ~/.config/suno-cookie.txt"
+        )
+    if secrets is not None:
+        secrets.add(raw)
+    return raw
+
+
+def persist_default_cookie_if_needed(
+    effective_cookie,
+    *,
+    explicit_input,
+    rotated,
+    secrets=None,
+    path=None,
+):
+    """Atomically write validated cookie to DEFAULT_COOKIE_FILE when changed or rotated."""
+    if not explicit_input and not rotated:
+        return False
+
+    target = DEFAULT_COOKIE_FILE if path is None else Path(path)
+    existing_normalized = _read_normalized_cookie_file(target, secrets=secrets)
+    if existing_normalized == effective_cookie:
+        return False
+
+    try:
+        write_cookie_file_atomic(target, effective_cookie)
+        return True
+    except OSError as exc:
+        reason = exc.strerror or str(exc) or type(exc).__name__
+        if secrets:
+            reason = redact_secrets(reason, secrets)
+        print(
+            f"Warning: failed to update default cookie file ({target}): {reason}",
+            file=sys.stderr,
+        )
+        return False
 
 
 def make_browser_token():
@@ -557,6 +746,7 @@ def _http_exchange(method, url, headers, body=None, *, timeout=TIMEOUT):
             with conn.getresponse() as response:
                 raw = response.read(1_048_576)
                 status = response.status
+                response_headers = response.headers
                 request_id = (
                     response.getheader("x-request-id")
                     or response.getheader("request-id")
@@ -585,27 +775,37 @@ def _http_exchange(method, url, headers, body=None, *, timeout=TIMEOUT):
         raw = redact_secrets(raw.decode("utf-8-sig", errors="replace"), proxy_secrets).encode(
             "utf-8"
         )
-    return status, raw, context, request_id
+    return status, raw, context, request_id, response_headers
 
 
-def http_json_request(method, url, headers, body=None, *, timeout=TIMEOUT):
-    """Send a single HTTP(S) JSON request without automatic redirects or retries."""
-    status, raw, context, _ = _http_exchange(method, url, headers, body=body, timeout=timeout)
+def http_json_request_with_headers(method, url, headers, body=None, *, timeout=TIMEOUT):
+    """Send a single HTTP(S) JSON request and return (status, parsed_json, response_headers)."""
+    status, raw, context, _, response_headers = _http_exchange(
+        method, url, headers, body=body, timeout=timeout
+    )
     if not 200 <= status < 300:
         raise SunoError(f"{context} {error_detail(raw)}")
 
     text = raw.decode("utf-8-sig", errors="replace").strip()
     if not text:
-        return status, {}
+        return status, {}, response_headers
     try:
-        return status, json.loads(text)
+        return status, json.loads(text), response_headers
     except ValueError as exc:
         raise SunoError(f"{context} expected JSON response, got invalid payload") from exc
 
 
+def http_json_request(method, url, headers, body=None, *, timeout=TIMEOUT):
+    """Send a single HTTP(S) JSON request without automatic redirects or retries."""
+    status, data, _ = http_json_request_with_headers(
+        method, url, headers, body=body, timeout=timeout
+    )
+    return status, data
+
+
 def http_json_poll(url, headers, *, timeout=TIMEOUT):
     """Send a GET poll request, returning an error dict for non-2xx instead of raising."""
-    status, raw, context, request_id = _http_exchange("GET", url, headers, timeout=timeout)
+    status, raw, context, request_id, _ = _http_exchange("GET", url, headers, timeout=timeout)
     if not 200 <= status < 300:
         return {
             "__error": status,
@@ -645,15 +845,29 @@ def extract_clerk_session_id(data):
     return ""
 
 
-def exchange_cookie_for_token(raw_cookie, *, secrets=None):
+def _exchange_cookie_for_token_details(raw_cookie, *, secrets=None):
     cookie_header, client_token = normalize_cookie(raw_cookie)
     if secrets is not None:
         secrets.add(cookie_header)
         secrets.add(client_token)
 
+    effective_cookie = cookie_header
+    effective_client = client_token
+    rotated = False
+
     query = f"_clerk_js_version={CLERK_JS_VERSION}"
     client_url = build_endpoint(AUTH_BASE, "/v1/client", query)
-    _, client_data = http_json_request("GET", client_url, clerk_headers(cookie_header))
+    _, client_data, client_headers = http_json_request_with_headers(
+        "GET", client_url, clerk_headers(effective_cookie)
+    )
+    rotated_from_client = extract_rotated_client_cookie(client_headers, secrets=secrets)
+    if rotated_from_client and rotated_from_client != effective_client:
+        effective_client = rotated_from_client
+        effective_cookie = update_cookie_client(effective_cookie, effective_client)
+        if secrets is not None:
+            secrets.add(effective_cookie)
+        rotated = True
+
     session_id = extract_clerk_session_id(client_data)
     if not session_id:
         raise SunoError(
@@ -663,18 +877,31 @@ def exchange_cookie_for_token(raw_cookie, *, secrets=None):
 
     token_path = f"/v1/client/sessions/{quote(session_id, safe='')}/tokens"
     token_url = build_endpoint(AUTH_BASE, token_path, query)
-    _, token_data = http_json_request(
+    _, token_data, token_headers = http_json_request_with_headers(
         "POST",
         token_url,
-        clerk_headers(cookie_header),
+        clerk_headers(effective_cookie),
         body=b"",
     )
+    rotated_from_token = extract_rotated_client_cookie(token_headers, secrets=secrets)
+    if rotated_from_token and rotated_from_token != effective_client:
+        effective_client = rotated_from_token
+        effective_cookie = update_cookie_client(effective_cookie, effective_client)
+        if secrets is not None:
+            secrets.add(effective_cookie)
+        rotated = True
+
     jwt = token_data.get("jwt") if isinstance(token_data, dict) else None
     if not isinstance(jwt, str) or not jwt.strip():
         raise SunoError("Clerk token response did not include a JWT")
     jwt = jwt.strip()
     if secrets is not None:
         secrets.add(jwt)
+    return jwt, effective_cookie, rotated
+
+
+def exchange_cookie_for_token(raw_cookie, *, secrets=None):
+    jwt, _, _ = _exchange_cookie_for_token_details(raw_cookie, secrets=secrets)
     return jwt
 
 
@@ -684,10 +911,36 @@ def resolve_token(args, *, secrets=None):
         if secrets is not None:
             secrets.add(token)
         return token, "token"
+
     if args.cookie:
-        token = exchange_cookie_for_token(args.cookie, secrets=secrets)
+        token, effective_cookie, rotated = _exchange_cookie_for_token_details(
+            args.cookie, secrets=secrets
+        )
+        persist_default_cookie_if_needed(
+            effective_cookie,
+            explicit_input=True,
+            rotated=rotated,
+            secrets=secrets,
+        )
         return token, "cookie"
-    raise SunoError("Missing Suno credentials: pass --token or --cookie / --cookie-file")
+
+    default_cookie = read_default_cookie_file(secrets=secrets)
+    if default_cookie:
+        token, effective_cookie, rotated = _exchange_cookie_for_token_details(
+            default_cookie, secrets=secrets
+        )
+        persist_default_cookie_if_needed(
+            effective_cookie,
+            explicit_input=False,
+            rotated=rotated,
+            secrets=secrets,
+        )
+        return token, "cookie"
+
+    raise SunoError(
+        "Missing Suno credentials: pass --token or --cookie / --cookie-file, "
+        "or save your browser __client cookie to ~/.config/suno-cookie.txt"
+    )
 
 
 def chunk_list(items, size):

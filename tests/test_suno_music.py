@@ -22,6 +22,8 @@ SPEC.loader.exec_module(suno)
 TEST_TOKEN = "eyJhbGciOiJSUzI1NiJ9.direct-jwt-secret.sig"
 TEST_CLIENT = "eyJhbGciOiJSUzI1NiJ9.clerk-client-secret.sig"
 TEST_COOKIE = f"theme=dark; __client={TEST_CLIENT}; lang=en"
+ROTATED_CLIENT_1 = "eyJhbGciOiJSUzI1NiJ9.rotated-client-step1-secret.sig"
+ROTATED_CLIENT_2 = "eyJhbGciOiJSUzI1NiJ9.rotated-client-step2-secret.sig"
 EXCHANGED_JWT = "eyJhbGciOiJSUzI1NiJ9.exchanged-session-jwt-secret.sig"
 CLIP_UUID_1 = "11111111-2222-3333-4444-555555555555"
 CLIP_UUID_2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -87,10 +89,25 @@ def make_http_response(payload=None, status=200, headers=None):
     else:
         body = json.dumps(payload).encode("utf-8")
 
-    fields = {"Content-Type": "application/json", **(headers or {})}
-    if "Transfer-Encoding" not in fields:
-        fields.setdefault("Content-Length", str(len(body)))
-    lines = [f"HTTP/1.1 {status} Response", *(f"{k}: {v}" for k, v in fields.items()), "", ""]
+    if headers is None:
+        header_pairs = []
+    elif isinstance(headers, dict):
+        header_pairs = []
+        for k, v in headers.items():
+            if isinstance(v, (list, tuple)):
+                header_pairs.extend((k, item) for item in v)
+            else:
+                header_pairs.append((k, v))
+    else:
+        header_pairs = list(headers)
+
+    lower_names = {k.lower() for k, _ in header_pairs}
+    if "content-type" not in lower_names:
+        header_pairs.insert(0, ("Content-Type", "application/json"))
+    if "transfer-encoding" not in lower_names and "content-length" not in lower_names:
+        header_pairs.append(("Content-Length", str(len(body))))
+
+    lines = [f"HTTP/1.1 {status} Response", *(f"{k}: {v}" for k, v in header_pairs), "", ""]
     sock = Mock()
     sock.makefile.return_value = io.BytesIO("\r\n".join(lines).encode("utf-8") + body)
     resp = http.client.HTTPResponse(sock)
@@ -153,6 +170,10 @@ class SunoMusicTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        self.default_cookie_file = self.root / "config" / "suno-cookie.txt"
+        default_cookie_patch = patch.object(suno, "DEFAULT_COOKIE_FILE", self.default_cookie_file)
+        default_cookie_patch.start()
+        self.addCleanup(default_cookie_patch.stop)
 
     def invoke(
         self,
@@ -260,7 +281,14 @@ class SunoMusicTests(unittest.TestCase):
         self.stdout = out.getvalue()
         self.stderr = err.getvalue()
         self.calls = recorder.calls
-        for secret in (TEST_TOKEN, TEST_CLIENT, TEST_COOKIE, EXCHANGED_JWT):
+        for secret in (
+            TEST_TOKEN,
+            TEST_CLIENT,
+            TEST_COOKIE,
+            ROTATED_CLIENT_1,
+            ROTATED_CLIENT_2,
+            EXCHANGED_JWT,
+        ):
             self.assertNotIn(secret, self.stdout)
             self.assertNotIn(secret, self.stderr)
         return code
@@ -1602,6 +1630,390 @@ class SunoMusicTests(unittest.TestCase):
         self.assertEqual(code3, 0)
         self.assertEqual(self.calls[0]["host"], "studio-api-prod.suno.com")
         self.assertIsNone(self.calls[0]["tunnel"])
+
+    def test_default_cookie_file_auto_lookup_and_clerk_exchange(self):
+        self.default_cookie_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.default_cookie_file.write_text(f"{TEST_COOKIE}\n", encoding="utf-8")
+        os.chmod(self.default_cookie_file, 0o600)
+        before_stat = self.default_cookie_file.stat()
+
+        code = self.invoke(
+            "--trash",
+            "clip-default-1",
+            "--json",
+            outcomes=[
+                make_http_response({"response": {"last_active_session_id": "sess_def_1"}}),
+                make_http_response({"jwt": EXCHANGED_JWT}),
+                make_http_response({"ids": ["clip-default-1"], "is_trashed": True}),
+            ],
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.calls[0]["host"], "auth.suno.com")
+        self.assertEqual(self.calls[0]["headers"]["Cookie"], TEST_COOKIE)
+        self.assertEqual(self.calls[2]["headers"]["Authorization"], f"Bearer {EXCHANGED_JWT}")
+        self.assertEqual(json.loads(self.stdout)["auth_mode"], "cookie")
+        # No rotation occurred, so the default cookie file was not rewritten
+        after_stat = self.default_cookie_file.stat()
+        self.assertEqual(before_stat.st_ino, after_stat.st_ino)
+        self.assertEqual(self.default_cookie_file.read_text(encoding="utf-8"), f"{TEST_COOKIE}\n")
+
+        # Raw __client token in DEFAULT_COOKIE_FILE also works without explicit flags
+        self.default_cookie_file.write_text(f"  {TEST_CLIENT}  \n", encoding="utf-8")
+        code2 = self.invoke(
+            "--restore",
+            "clip-default-2",
+            outcomes=[
+                make_http_response({"response": {"last_active_session_id": "sess_def_2"}}),
+                make_http_response({"jwt": EXCHANGED_JWT}),
+                make_http_response({"ids": ["clip-default-2"], "is_trashed": False}),
+            ],
+        )
+        self.assertEqual(code2, 0)
+        self.assertEqual(self.calls[0]["headers"]["Cookie"], f"__client={TEST_CLIENT}")
+
+    def test_default_cookie_file_missing_or_empty_errors_clearly(self):
+        # Missing default cookie file
+        self.assertFalse(self.default_cookie_file.exists())
+        code_missing = self.invoke("--trash", "clip-no-auth")
+        self.assertEqual(code_missing, 1)
+        self.assertEqual(self.calls, [])
+        self.assertIn("--token", self.stderr)
+        self.assertIn("--cookie", self.stderr)
+        self.assertIn("--cookie-file", self.stderr)
+        self.assertIn("~/.config/suno-cookie.txt", self.stderr)
+
+        # Empty / whitespace-only default cookie file
+        self.default_cookie_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.default_cookie_file.write_text("   \n\t  ", encoding="utf-8")
+        code_empty = self.invoke("--trash", "clip-empty-default")
+        self.assertEqual(code_empty, 1)
+        self.assertEqual(self.calls, [])
+        self.assertIn("empty", self.stderr)
+        self.assertIn("--token", self.stderr)
+        self.assertIn("--cookie", self.stderr)
+        self.assertIn("--cookie-file", self.stderr)
+        self.assertIn("~/.config/suno-cookie.txt", self.stderr)
+
+    def test_dry_run_never_reads_or_writes_default_cookie_file(self):
+        # 1. Missing default cookie file: dry-run succeeds without creating it
+        self.assertFalse(self.default_cookie_file.exists())
+        with (
+            patch.object(suno, "read_default_cookie_file", side_effect=AssertionError("must not read")),
+            patch.object(suno, "write_cookie_file_atomic", side_effect=AssertionError("must not write")),
+        ):
+            code1 = self.invoke("--download", CLIP_UUID_1, "--dry-run", "--json")
+        self.assertEqual(code1, 0)
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.default_cookie_file.exists())
+
+        # 2. Existing default cookie file (even with empty/garbage content): dry-run neither reads nor writes it
+        self.default_cookie_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.default_cookie_file.write_text("not-a-valid-cookie\n", encoding="utf-8")
+        before_stat = self.default_cookie_file.stat()
+        with (
+            patch.object(suno, "read_default_cookie_file", side_effect=AssertionError("must not read")),
+            patch.object(suno, "write_cookie_file_atomic", side_effect=AssertionError("must not write")),
+        ):
+            code2 = self.invoke("--delete", CLIP_UUID_1, "--dry-run", "--json")
+        self.assertEqual(code2, 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.default_cookie_file.stat().st_ino, before_stat.st_ino)
+        self.assertEqual(
+            self.default_cookie_file.read_text(encoding="utf-8"),
+            "not-a-valid-cookie\n",
+        )
+
+    def test_explicit_cookie_and_cookie_file_atomically_persist_default_cookie_with_0600(self):
+        self.assertFalse(self.default_cookie_file.parent.exists())
+
+        # 1. Explicit --cookie succeeds -> creates parent dir (0700) & writes DEFAULT_COOKIE_FILE (0600)
+        code1 = self.invoke(
+            "--trash",
+            "clip-write-1",
+            "--cookie",
+            f"Cookie: {TEST_COOKIE}",
+            outcomes=[
+                make_http_response({"response": {"last_active_session_id": "sess_w1"}}),
+                make_http_response({"jwt": EXCHANGED_JWT}),
+                make_http_response({"ids": ["clip-write-1"], "is_trashed": True}),
+            ],
+        )
+        self.assertEqual(code1, 0)
+        self.assertTrue(self.default_cookie_file.exists())
+        self.assertEqual(self.default_cookie_file.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.default_cookie_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.default_cookie_file.read_text(encoding="utf-8"), f"{TEST_COOKIE}\n")
+        self.assertEqual(list(self.default_cookie_file.parent.glob("*.tmp")), [])
+
+        # 2. Explicit --cookie-file with a different cookie succeeds -> atomically updates DEFAULT_COOKIE_FILE
+        other_cookie = self.root / "new-cookie.txt"
+        other_cookie.write_text(f"{ROTATED_CLIENT_1}\n", encoding="utf-8")
+        code2 = self.invoke(
+            "--restore",
+            "clip-write-2",
+            "--cookie-file",
+            str(other_cookie),
+            outcomes=[
+                make_http_response({"response": {"last_active_session_id": "sess_w2"}}),
+                make_http_response({"jwt": EXCHANGED_JWT}),
+                make_http_response({"ids": ["clip-write-2"], "is_trashed": False}),
+            ],
+        )
+        self.assertEqual(code2, 0)
+        self.assertEqual(self.default_cookie_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(
+            self.default_cookie_file.read_text(encoding="utf-8"),
+            f"__client={ROTATED_CLIENT_1}\n",
+        )
+        self.assertEqual(list(self.default_cookie_file.parent.glob("*.tmp")), [])
+
+        # 3. Re-passing identical normalized cookie does not rewrite DEFAULT_COOKIE_FILE
+        before_ino = self.default_cookie_file.stat().st_ino
+        code3 = self.invoke(
+            "--trash",
+            "clip-write-3",
+            "--cookie",
+            f"__client={ROTATED_CLIENT_1}",
+            outcomes=[
+                make_http_response({"response": {"last_active_session_id": "sess_w3"}}),
+                make_http_response({"jwt": EXCHANGED_JWT}),
+                make_http_response({"ids": ["clip-write-3"], "is_trashed": True}),
+            ],
+        )
+        self.assertEqual(code3, 0)
+        self.assertEqual(self.default_cookie_file.stat().st_ino, before_ino)
+
+    def test_invalid_explicit_cookie_never_overwrites_default_cookie_file(self):
+        original_content = f"__client={TEST_CLIENT}\n"
+        self.default_cookie_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.default_cookie_file.write_text(original_content, encoding="utf-8")
+        os.chmod(self.default_cookie_file, 0o600)
+        before_ino = self.default_cookie_file.stat().st_ino
+
+        bad_client = "eyJhbGciOiJSUzI1NiJ9.bad-invalid-client-secret.sig"
+        # 1. Clerk /v1/client returns 401 -> original default cookie file untouched & secret redacted
+        code1 = self.invoke(
+            "--trash",
+            "clip-bad-1",
+            "--cookie",
+            f"__client={bad_client}",
+            outcomes=[
+                make_http_response(
+                    {"errors": [{"code": "unauthorized", "message": f"invalid {bad_client}"}]},
+                    status=401,
+                )
+            ],
+        )
+        self.assertEqual(code1, 1)
+        self.assertNotIn(bad_client, self.stderr)
+        self.assertIn("***", self.stderr)
+        self.assertEqual(self.default_cookie_file.stat().st_ino, before_ino)
+        self.assertEqual(self.default_cookie_file.read_text(encoding="utf-8"), original_content)
+
+        # 2. Even if /v1/client rotates Set-Cookie, a failing /tokens (401) must NOT overwrite default file
+        code2 = self.invoke(
+            "--trash",
+            "clip-bad-2",
+            "--cookie",
+            f"__client={bad_client}",
+            outcomes=[
+                make_http_response(
+                    {"response": {"last_active_session_id": "sess_fail_tok"}},
+                    headers=[
+                        ("Set-Cookie", f"__client={ROTATED_CLIENT_1}; Path=/; HttpOnly; Secure"),
+                    ],
+                ),
+                make_http_response(
+                    {"errors": [{"code": "session_expired", "message": f"bad {ROTATED_CLIENT_1}"}]},
+                    status=401,
+                ),
+            ],
+        )
+        self.assertEqual(code2, 1)
+        self.assertNotIn(bad_client, self.stderr)
+        self.assertNotIn(ROTATED_CLIENT_1, self.stderr)
+        self.assertEqual(self.default_cookie_file.stat().st_ino, before_ino)
+        self.assertEqual(self.default_cookie_file.read_text(encoding="utf-8"), original_content)
+
+        # 3. Reading from DEFAULT_COOKIE_FILE directly when Clerk returns 401 also never clears/modifies it
+        code3 = self.invoke(
+            "--trash",
+            "clip-bad-3",
+            outcomes=[
+                make_http_response(
+                    {"errors": [{"code": "unauthorized", "message": f"expired {TEST_CLIENT}"}]},
+                    status=401,
+                )
+            ],
+        )
+        self.assertEqual(code3, 1)
+        self.assertNotIn(TEST_CLIENT, self.stderr)
+        self.assertEqual(self.default_cookie_file.stat().st_ino, before_ino)
+        self.assertEqual(self.default_cookie_file.read_text(encoding="utf-8"), original_content)
+
+    def test_clerk_multiple_set_cookie_rotation_updates_default_cookie_file(self):
+        self.default_cookie_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.default_cookie_file.write_text(f"{TEST_COOKIE}\n", encoding="utf-8")
+        os.chmod(self.default_cookie_file, 0o600)
+
+        # Multiple Set-Cookie headers across both Clerk endpoints; non-__client & Max-Age=0 ignored
+        code = self.invoke(
+            "--trash",
+            "clip-rot-1",
+            "--json",
+            outcomes=[
+                make_http_response(
+                    {"response": {"last_active_session_id": "sess_rot_1"}},
+                    headers=[
+                        ("Set-Cookie", "__cf_bm=cf_token_1; Path=/; HttpOnly"),
+                        ("Set-Cookie", "__client_uat=1735000000; Path=/"),
+                        (
+                            "Set-Cookie",
+                            f"__client={ROTATED_CLIENT_1}; Path=/; Domain=.suno.com; HttpOnly; Secure",
+                        ),
+                    ],
+                ),
+                make_http_response(
+                    {"jwt": EXCHANGED_JWT},
+                    headers=[
+                        ("Set-Cookie", "__client=; Path=/; Max-Age=0"),
+                        ("Set-Cookie", "__client=expired_val; Path=/; Max-Age=0"),
+                        ("Set-Cookie", "__client_uat=1735000001; Path=/"),
+                        (
+                            "Set-Cookie",
+                            f"__client={ROTATED_CLIENT_2}; Path=/; HttpOnly; Secure; SameSite=Lax",
+                        ),
+                    ],
+                ),
+                make_http_response({"ids": ["clip-rot-1"], "is_trashed": True}),
+            ],
+        )
+        self.assertEqual(code, 0)
+        # /tokens request used the rotated __client from /v1/client
+        self.assertEqual(
+            self.calls[1]["headers"]["Cookie"],
+            f"theme=dark; __client={ROTATED_CLIENT_1}; lang=en",
+        )
+        # Default cookie file was atomically updated with final rotated __client and 0600 mode
+        self.assertEqual(self.default_cookie_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(
+            self.default_cookie_file.read_text(encoding="utf-8"),
+            f"theme=dark; __client={ROTATED_CLIENT_2}; lang=en\n",
+        )
+        self.assertEqual(list(self.default_cookie_file.parent.glob("*.tmp")), [])
+
+        # Clearing/expired or unchanged Set-Cookie headers do NOT clear or rewrite the default file
+        before_ino = self.default_cookie_file.stat().st_ino
+        code2 = self.invoke(
+            "--restore",
+            "clip-rot-2",
+            outcomes=[
+                make_http_response(
+                    {"response": {"last_active_session_id": "sess_rot_2"}},
+                    headers=[
+                        ("Set-Cookie", "__client=; Path=/; Max-Age=0"),
+                        ("Set-Cookie", f"__client={ROTATED_CLIENT_2}; Path=/; HttpOnly"),
+                    ],
+                ),
+                make_http_response(
+                    {"jwt": EXCHANGED_JWT},
+                    headers=[
+                        ("Set-Cookie", "__client=ignored_deleted; Path=/; Max-Age=0"),
+                    ],
+                ),
+                make_http_response({"ids": ["clip-rot-2"], "is_trashed": False}),
+            ],
+        )
+        self.assertEqual(code2, 0)
+        self.assertEqual(self.default_cookie_file.stat().st_ino, before_ino)
+        self.assertEqual(
+            self.default_cookie_file.read_text(encoding="utf-8"),
+            f"theme=dark; __client={ROTATED_CLIENT_2}; lang=en\n",
+        )
+
+    def test_explicit_token_never_reads_or_modifies_default_cookie_file(self):
+        # 1. Does not create DEFAULT_COOKIE_FILE when absent
+        self.assertFalse(self.default_cookie_file.exists())
+        code1 = self.invoke(
+            "--trash",
+            "clip-tok-1",
+            "--token",
+            TEST_TOKEN,
+            outcomes=[make_http_response({"ids": ["clip-tok-1"], "is_trashed": True})],
+        )
+        self.assertEqual(code1, 0)
+        self.assertFalse(self.default_cookie_file.exists())
+
+        # 2. Does not read or modify existing DEFAULT_COOKIE_FILE
+        sentinel = f"__client={TEST_CLIENT}\n"
+        self.default_cookie_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.default_cookie_file.write_text(sentinel, encoding="utf-8")
+        before_ino = self.default_cookie_file.stat().st_ino
+
+        with (
+            patch.object(suno, "read_default_cookie_file", side_effect=AssertionError("must not read")),
+            patch.object(suno, "write_cookie_file_atomic", side_effect=AssertionError("must not write")),
+        ):
+            code2 = self.invoke(
+                "--restore",
+                "clip-tok-2",
+                "--token",
+                TEST_TOKEN,
+                outcomes=[make_http_response({"ids": ["clip-tok-2"], "is_trashed": False})],
+            )
+        self.assertEqual(code2, 0)
+        self.assertEqual(self.default_cookie_file.stat().st_ino, before_ino)
+        self.assertEqual(self.default_cookie_file.read_text(encoding="utf-8"), sentinel)
+
+    def test_default_cookie_writeback_failure_warns_without_failing_or_leaking_secrets(self):
+        with patch.object(
+            suno,
+            "write_cookie_file_atomic",
+            side_effect=PermissionError(13, f"Read-only file system ({TEST_COOKIE})"),
+        ):
+            code = self.invoke(
+                "--trash",
+                "clip-ro-1",
+                "--cookie",
+                TEST_COOKIE,
+                "--json",
+                outcomes=[
+                    make_http_response({"response": {"last_active_session_id": "sess_ro"}}),
+                    make_http_response({"jwt": EXCHANGED_JWT}),
+                    make_http_response({"ids": ["clip-ro-1"], "is_trashed": True}),
+                ],
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(self.stdout)["action"], "trash")
+        self.assertIn("Warning:", self.stderr)
+        self.assertIn("***", self.stderr)
+        self.assertNotIn(TEST_COOKIE, self.stderr)
+        self.assertNotIn(TEST_CLIENT, self.stderr)
+        self.assertNotIn(EXCHANGED_JWT, self.stderr)
+
+        # Real read-only parent directory test (when running as non-root)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            ro_dir = self.default_cookie_file.parent
+            ro_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            os.chmod(ro_dir, 0o500)
+            self.addCleanup(lambda: os.chmod(ro_dir, 0o700))
+            code_fs = self.invoke(
+                "--trash",
+                "clip-ro-2",
+                "--cookie",
+                TEST_COOKIE,
+                "--json",
+                outcomes=[
+                    make_http_response({"response": {"last_active_session_id": "sess_ro2"}}),
+                    make_http_response({"jwt": EXCHANGED_JWT}),
+                    make_http_response({"ids": ["clip-ro-2"], "is_trashed": True}),
+                ],
+            )
+            self.assertEqual(code_fs, 0)
+            self.assertEqual(json.loads(self.stdout)["action"], "trash")
+            self.assertIn("Warning:", self.stderr)
+            self.assertFalse(self.default_cookie_file.exists())
 
 
 if __name__ == "__main__":
