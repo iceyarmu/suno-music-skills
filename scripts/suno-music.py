@@ -380,7 +380,43 @@ def _host_in_no_proxy(hostname, no_proxy_value):
     return False
 
 
-def _should_bypass_proxy(hostname, proxies):
+def _normalize_proxy_map(raw_proxies):
+    if not isinstance(raw_proxies, dict):
+        return {}
+    return {
+        str(k).lower(): v
+        for k, v in raw_proxies.items()
+        if isinstance(v, str) and v.strip()
+    }
+
+
+def _get_os_system_proxies():
+    """Read OS-level proxy settings when available (macOS sysconf / Windows registry)."""
+    for attr in ("getproxies_macosx_sysconf", "getproxies_registry"):
+        getter = getattr(urllib.request, attr, None)
+        if callable(getter):
+            try:
+                system_proxies = _normalize_proxy_map(getter())
+            except Exception:
+                continue
+            if system_proxies:
+                return system_proxies
+    return {}
+
+
+def _system_proxy_bypass(hostname):
+    for attr in ("proxy_bypass_macosx_sysconf", "proxy_bypass_registry"):
+        checker = getattr(urllib.request, attr, None)
+        if callable(checker):
+            try:
+                if checker(hostname):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _should_bypass_proxy(hostname, proxies, *, check_system_bypass=False):
     if not hostname:
         return True
     env_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
@@ -389,9 +425,13 @@ def _should_bypass_proxy(hostname, proxies):
     if isinstance(proxies, dict) and _host_in_no_proxy(hostname, proxies.get("no") or ""):
         return True
     try:
-        return bool(urllib.request.proxy_bypass(hostname))
+        if urllib.request.proxy_bypass(hostname):
+            return True
     except Exception:
-        return False
+        pass
+    if check_system_bypass and _system_proxy_bypass(hostname):
+        return True
+    return False
 
 
 def _parse_http_proxy_url(raw_proxy):
@@ -416,16 +456,30 @@ def resolve_proxy_for_url(url):
     """Resolve an HTTP(S) proxy URL via env vars or system config, honoring bypass rules."""
     if not url.scheme or not url.hostname:
         return None
-    raw_proxies = urllib.request.getproxies() or {}
-    proxies = {
-        str(k).lower(): v
-        for k, v in raw_proxies.items()
-        if isinstance(v, str) and v.strip()
-    }
-    if not proxies or _should_bypass_proxy(url.hostname, proxies):
+    proxies = _normalize_proxy_map(urllib.request.getproxies())
+    scheme = url.scheme.lower()
+    used_system_fallback = False
+
+    # Python's urllib.request.getproxies() short-circuits when NO_PROXY alone is set
+    # in the environment (returning {"no": "..."}), skipping OS system proxy settings.
+    if proxies and not any(key in proxies for key in ("http", "https", "all")):
+        system_proxies = _get_os_system_proxies()
+        if system_proxies:
+            merged = dict(system_proxies)
+            combined_no = ",".join(
+                part for part in (system_proxies.get("no"), proxies.get("no")) if part
+            )
+            merged.update(proxies)
+            if combined_no:
+                merged["no"] = combined_no
+            proxies = merged
+            used_system_fallback = True
+
+    if not proxies or _should_bypass_proxy(
+        url.hostname, proxies, check_system_bypass=used_system_fallback
+    ):
         return None
 
-    scheme = url.scheme.lower()
     for key in (scheme, "all"):
         candidate = _parse_http_proxy_url(proxies.get(key))
         if candidate is not None:

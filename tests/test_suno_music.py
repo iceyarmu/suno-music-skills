@@ -154,7 +154,16 @@ class SunoMusicTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
-    def invoke(self, *argv, outcomes=None, env=None, proxies=None, proxy_bypass=False):
+    def invoke(
+        self,
+        *argv,
+        outcomes=None,
+        env=None,
+        proxies=None,
+        proxy_bypass=False,
+        system_proxies=None,
+        system_proxy_bypass=False,
+    ):
         recorder = FakeConnectionRecorder(outcomes or [])
         for outcome in outcomes or []:
             if isinstance(outcome, http.client.HTTPResponse):
@@ -183,6 +192,55 @@ class SunoMusicTests(unittest.TestCase):
             patches.append(
                 patch.object(urllib.request, "proxy_bypass", return_value=bool(proxy_bypass))
             )
+
+        sys_proxy_map = dict(system_proxies) if system_proxies is not None else {}
+        if system_proxies is not None and not any(
+            hasattr(urllib.request, attr)
+            for attr in ("getproxies_macosx_sysconf", "getproxies_registry")
+        ):
+            patches.append(
+                patch.object(
+                    urllib.request,
+                    "getproxies_macosx_sysconf",
+                    return_value=sys_proxy_map,
+                    create=True,
+                )
+            )
+        else:
+            for attr in ("getproxies_macosx_sysconf", "getproxies_registry"):
+                if hasattr(urllib.request, attr):
+                    patches.append(patch.object(urllib.request, attr, return_value=sys_proxy_map))
+
+        if (callable(system_proxy_bypass) or system_proxy_bypass) and not any(
+            hasattr(urllib.request, attr)
+            for attr in ("proxy_bypass_macosx_sysconf", "proxy_bypass_registry")
+        ):
+            bypass_kwargs = (
+                {"side_effect": system_proxy_bypass}
+                if callable(system_proxy_bypass)
+                else {"return_value": bool(system_proxy_bypass)}
+            )
+            patches.append(
+                patch.object(
+                    urllib.request,
+                    "proxy_bypass_macosx_sysconf",
+                    create=True,
+                    **bypass_kwargs,
+                )
+            )
+        else:
+            for attr in ("proxy_bypass_macosx_sysconf", "proxy_bypass_registry"):
+                if hasattr(urllib.request, attr):
+                    if callable(system_proxy_bypass):
+                        patches.append(
+                            patch.object(urllib.request, attr, side_effect=system_proxy_bypass)
+                        )
+                    else:
+                        patches.append(
+                            patch.object(
+                                urllib.request, attr, return_value=bool(system_proxy_bypass)
+                            )
+                        )
 
         if env is not None:
             patches.append(patch.dict(os.environ, env, clear=True))
@@ -1484,6 +1542,66 @@ class SunoMusicTests(unittest.TestCase):
         self.assertNotIn(encoded_auth, self.stderr)
         self.assertIn("HTTP 407", self.stderr)
         self.assertIn("***", self.stderr)
+
+    def test_no_proxy_only_env_falls_back_to_os_system_proxies(self):
+        # 1. NO_PROXY set without HTTP(S)_PROXY causes stdlib getproxies() to return {"no": ...};
+        #    resolve_proxy_for_url must merge OS system proxies and tunnel non-bypassed hosts.
+        code1 = self.invoke(
+            "--trash",
+            "clip-sys-1",
+            "--token",
+            TEST_TOKEN,
+            proxies="env",
+            env={"NO_PROXY": "127.0.0.1,localhost,::1"},
+            system_proxies={
+                "http": "http://127.0.0.1:1087",
+                "https": "http://127.0.0.1:1087",
+                "socks": "socks5://127.0.0.1:1086",
+            },
+            outcomes=[make_http_response({"ids": ["clip-sys-1"], "is_trashed": True})],
+        )
+        self.assertEqual(code1, 0)
+        self.assertEqual(self.calls[0]["scheme"], "https")
+        self.assertEqual(self.calls[0]["host"], "127.0.0.1")
+        self.assertEqual(self.calls[0]["port"], 1087)
+        self.assertEqual(
+            self.calls[0]["tunnel"],
+            {"host": "studio-api-prod.suno.com", "port": 443, "headers": {}},
+        )
+
+        # 2. NO_PROXY matching the target host still bypasses the merged OS system proxy
+        code2 = self.invoke(
+            "--trash",
+            "clip-sys-2",
+            "--token",
+            TEST_TOKEN,
+            proxies="env",
+            env={"NO_PROXY": "127.0.0.1,localhost,.suno.com"},
+            system_proxies={
+                "http": "http://127.0.0.1:1087",
+                "https": "http://127.0.0.1:1087",
+            },
+            outcomes=[make_http_response({"ids": ["clip-sys-2"], "is_trashed": True})],
+        )
+        self.assertEqual(code2, 0)
+        self.assertEqual(self.calls[0]["host"], "studio-api-prod.suno.com")
+        self.assertIsNone(self.calls[0]["tunnel"])
+
+        # 3. OS system proxy bypass rule is also honored when falling back to system proxies
+        code3 = self.invoke(
+            "--trash",
+            "clip-sys-3",
+            "--token",
+            TEST_TOKEN,
+            proxies="env",
+            env={"NO_PROXY": "127.0.0.1,localhost,::1"},
+            system_proxies={"https": "http://127.0.0.1:1087"},
+            system_proxy_bypass=lambda host: host == "studio-api-prod.suno.com",
+            outcomes=[make_http_response({"ids": ["clip-sys-3"], "is_trashed": True})],
+        )
+        self.assertEqual(code3, 0)
+        self.assertEqual(self.calls[0]["host"], "studio-api-prod.suno.com")
+        self.assertIsNone(self.calls[0]["tunnel"])
 
 
 if __name__ == "__main__":
