@@ -1,6 +1,6 @@
 # Official Remote Suno MCP Workflow
 
-Operational workflow for generating, auditioning, checking, editing, extending, creating sound effects/voices/visuals, and organizing workspaces via Suno's official remote MCP server (`https://api.suno.com/mcp`) — plus manual fallback and CLI audio download / deletion boundaries.
+Operational workflow for Suno's default 3-step music-generation pipeline (**Generate via official remote MCP → Zero-quota local MP3 download → Permanent cloud cleanup of verified new clips**), plus optional cloud auditioning, checks, edits, extensions, SFX, Voices, Visuals, workspaces, manual fallback, and tiered CLI deletion boundaries.
 
 > **Reference docs**:
 > - [../suno/mcp-api-mapping.md](../suno/mcp-api-mapping.md) — Exact parameter mapping, measured credit costs, and tool quirks
@@ -39,21 +39,42 @@ Show a concise summary before calling any create tool:
 - **Cost**: ~10 song credits (~20 with Max Mode) for **2 takes** + current balance
 
 ### Step C — Submit, Poll, Report
-1. Optionally create/find a workspace first (free: `workspaces-create` or `workspaces-list`) and pass `workspace_id`.
+1. Optionally create/find a workspace first (free: `workspaces-create` or `workspaces-list`) and pass `workspace_id` (only needed if the user asks to keep clips in the cloud).
 2. Call the creation tool with an `idempotency_key`.
    - `402` (out of credits) → call `account-upgrade`, share the link, stop.
    - `403` (plan/feature restriction) → name the missing feature and offer to retry without optional flags or fall back to `suno.com`.
    - `400` (content check) → quote Suno's message verbatim and stop.
-3. Poll `audio-wait(ids: clip_ids, until: "complete")` repeatedly until complete (returns every ~50s; songs usually finish in 1–3 minutes).
-4. Call `account-usage` again to report exact credits spent (`before − after`) and share both `song_url` links (`https://suno.com/song/<clip_id>`).
+3. Poll `audio-wait(ids: clip_ids, until: "complete")` repeatedly until complete (returns every ~50s; songs usually finish in 1–3 minutes) and collect the generated `clip_id` list.
+4. Call `account-usage` again to record exact credits spent (`before − after`).
+
+### Step D — Default Post-Generation Pipeline (Zero-Quota MP3 Download → Permanent Cloud Delete)
+Unless the user explicitly asked to keep the generated songs in the cloud, audition in the browser first, move them to Trash, or download WAV/M4A instead, immediately complete the local-delivery closed loop:
+
+1. **Extract browser session credentials**: Read a short-lived Bearer JWT (`--token`) or `__client` Cookie (`--cookie` / `--cookie-file`) from the user's open signed-in `suno.com` tab (never read/write `.env`).
+2. **Zero-quota local MP3 download**:
+   ```bash
+   python3 scripts/suno-music.py --download <clip_ids...> --out ./downloads --token <jwt> --json
+   ```
+   - Uses `GET /api/studio/clip/{id}/download?format=mp3` on Studio-enabled accounts (`route: "studio"`, `quota_consumed: false`, no Studio project needed).
+   - If the account lacks `studio` access, the CLI **blocks by default** (exit `1`, `status: "blocked"`, `reason: "counted_route_requires_force"`, `quota_consumed: false`). Stop, inform the user that downloading would consume monthly download allowance, wait for explicit approval before re-running with `--force`, and **do not delete** cloud clips while blocked.
+3. **Permanent cloud cleanup (verified downloads only)**:
+   - Inspect `--json` output and verify `downloaded_ids` (only clips with `status == "downloaded"` whose local `.mp3` files passed format verification).
+   - **Download failure safeguard**: If any clip is in `failed_ids` (or failed verification), **never** pass it to `--delete` — keep its cloud copy intact and report the error.
+   - For the newly generated, verified `downloaded_ids`, reuse the same session token/cookie to permanently delete them directly (`POST /api/clips/delete/`, 20 clips/batch; no need to run `--trash` first):
+     ```bash
+     python3 scripts/suno-music.py --delete <verified_downloaded_clip_ids...> --token <jwt> --json
+     ```
+4. **Final report**: Share exact credits spent, local `.mp3` paths, `route` / `quota_consumed` status, and the permanently deleted cloud `clip_id` list (plus any retained cloud `song_url` if a clip failed download or the user asked to keep it).
 
 ---
 
-## 3. Audition, Check Takes & Approve
+## 3. Cloud Auditioning, Take Checks & Approval (When Keeping Clips in Cloud)
+
+Use this section when the user asks to keep clips in the cloud, audition before downloading, or iterate with edits/extensions/Visuals:
 
 ### Listening (Free First)
-- Default to sharing the `song_url` (or compact embed `https://suno.com/embed/<clip_id>`) for free browser listening.
-- Prefer browser auditioning before downloading locally; when saving files locally, use `scripts/suno-music.py --download` (uncounted via the Studio endpoint on Premier+Studio plans; counted against monthly download allowance on non-Studio plans).
+- Share `song_url` (`https://suno.com/song/<clip_id>`) or compact embed (`https://suno.com/embed/<clip_id>`) for free browser listening.
+- When saving files locally, run `scripts/suno-music.py --download` (`route: "studio"` with `quota_consumed: false` on Studio-enabled plans; counted non-Studio fallback is blocked by default until the user approves `--force`).
 
 ### Advisory Take Check (Free: `audio-listen` + `audio-retrieve`)
 - Useful right after generation to verify sung lyrics, tempo, vocal gender, exclusions, and applied settings.
@@ -141,10 +162,10 @@ Visuals require a paid plan and spend **Visuals credits**. Full details & measur
 All audio downloads (`mp3`, `m4a`, and lossless `wav`) are routed through [../../scripts/suno-music.py](../../scripts/suno-music.py) `--download` instead of MCP `audio-download`:
 - **Default format is `mp3`**; pass `--format m4a` or `--format wav` (16-bit / 48 kHz stereo lossless) when needed, and `--out <dir>` to choose the output folder.
 - Authenticate with a short-lived Bearer JWT (`--token`) or `__client` Cookie (`--cookie` / `--cookie-file`) extracted from the user's open `suno.com` browser session (never read/write `.env`).
-- **Automatic route selection** via `GET /api/billing/info/`:
-  - **Studio route** (accounts with `studio` feature, unless `--legacy-wav` is passed): polls `GET /api/studio/clip/{id}/download?format={mp3|m4a|wav}` every 3s (up to 4 min, 1–2s backoff on `rate_limited`) directly on plain workspace clips — no Studio project required, uncounted on Premier+Studio plans.
-  - **Non-Studio fallback** (counted against monthly download allowance, protected by the quota guard unless `--force` is passed): `mp3` / `m4a` poll `GET /api/download/clip/{id}?format={mp3|m4a}`; `wav` (or `--format wav --legacy-wav`) runs `POST /api/gen/{id}/convert_wav/` + 5s poll `GET /api/gen/{id}/wav_file/`.
-- Streams signed S3 URLs (without Suno auth headers) to `.part`, verifies integrity (`mp3` ID3/MPEG sync, `m4a` `ftyp`, `wav` RIFF/WAVE + size-vs-duration + embedded `ICMT` `id=<clip_id>`), and atomically renames. Existing files are skipped unless `--force` is passed.
+- **Automatic route selection & quota protection** via `GET /api/billing/info/`:
+  - **Studio route (default, zero monthly quota consumed)**: On accounts with `studio` feature (unless `--legacy-wav` is passed), polls `GET /api/studio/clip/{id}/download?format={mp3|m4a|wav}` every 3s (up to 4 min, 1–2s backoff on `rate_limited`) directly on plain workspace clips — no Studio project required (`route: "studio"`, `quota_consumed: false`).
+  - **Non-Studio counted-route guard (blocked by default unless `--force`)**: When the account lacks `studio` access, `--download` refuses by default (exit `1`, `status: "blocked"`, `reason: "counted_route_requires_force"` or `"quota_exceeded"`, `quota_consumed: false`). Inform the user and pass `--force` only after explicit approval to proceed on counted routes (`route: "web"` via `GET /api/download/clip/{id}?format={mp3|m4a}`, or `route: "legacy"` via `POST /api/gen/{id}/convert_wav/` + 5s poll `GET /api/gen/{id}/wav_file/`; explicit `--format wav --legacy-wav` also checks remaining allowance unless `--force`).
+- Streams signed S3 URLs (without Suno auth headers) to `.part`, verifies integrity (`mp3` ID3/MPEG sync, `m4a` `ftyp`, `wav` RIFF/WAVE + size-vs-duration + embedded `ICMT` `id=<clip_id>`), atomically renames, and emits `route`, `quota_consumed`, `downloaded_ids`, `skipped_ids`, and `failed_ids` in `--json` output. Existing files are skipped unless `--force` is passed.
 
 ```bash
 # Default MP3 download
@@ -174,12 +195,14 @@ If Suno MCP is not configured, unauthenticated, or missing a needed feature (suc
 
 ## 11. Audio Download & Clip Deletion CLI (`scripts/suno-music.py`)
 
-Suno's official remote MCP server (`https://api.suno.com/mcp`) **does not provide any clip trash, restore, or delete tool**, and `dislike: true` does not delete clips. In addition, all audio file downloads are unified onto [../../scripts/suno-music.py](../../scripts/suno-music.py) so Premier+Studio accounts automatically use the uncounted Studio endpoint and all formats receive local integrity verification:
-- `--download <clip_id ...>` — download clips via Studio / Web / Legacy routes (`--format mp3|m4a|wav`, default `mp3`; `--out DIR`, `--legacy-wav`, `--force`)
+Suno's official remote MCP server (`https://api.suno.com/mcp`) **does not provide any clip trash, restore, or delete tool**, and `dislike: true` does not delete clips. In addition, all audio file downloads are unified onto [../../scripts/suno-music.py](../../scripts/suno-music.py) so Studio-enabled accounts automatically use the zero-quota Studio endpoint, non-Studio counted fallbacks are blocked by default unless `--force`, and all formats receive local integrity verification:
+- `--download <clip_id ...>` — download clips via zero-quota Studio route by default (`--format mp3|m4a|wav`, default `mp3`; `--out DIR`, `--legacy-wav`, `--force`)
 - `--trash <clip_id ...>` — reversible move to Suno Trash (`POST /api/gen/trash`, `trash: true`)
 - `--restore <clip_id ...>` — restore from Trash (`POST /api/gen/trash`, `trash: false`)
-- `--delete <clip_id ...>` — **irreversible** permanent deletion in 20-clip batches (`POST /api/clips/delete/`)
+- `--delete <clip_id ...>` — **irreversible** permanent deletion in 20-clip batches (`POST /api/clips/delete/`; no prior `--trash` required)
 
-**Mandatory rules**:
-- Never invoke `--trash` or `--delete` without explicit user instruction (confirm before `--delete`).
-- Extract a short-lived Bearer JWT (`--token`) or `__client` Cookie (`--cookie` / `--cookie-file`) directly from the user's open `suno.com` browser session; never read or write `.env` or persist secrets in the repo.
+**Tiered safety boundaries**:
+- **Default generation pipeline**: Auto-run `--delete` on **newly generated, locally downloaded and verified** `clip_id`s from the current run (`downloaded_ids` from `--download --json`) unless the user asked to retain cloud copies or move them to Trash.
+- **Pre-existing library clips**: Never invoke `--trash` or `--delete` on existing library clips without explicit user instruction (and clarify `--trash` vs `--delete` if ambiguous).
+- **Download failure / quota block**: Never invoke `--delete` on any clip that failed download, failed format verification, or was blocked by the non-Studio counted-route guard.
+- **Credentials**: Extract a short-lived Bearer JWT (`--token`) or `__client` Cookie (`--cookie` / `--cookie-file`) directly from the user's open `suno.com` browser session; never read or write `.env` or persist secrets in the repo.

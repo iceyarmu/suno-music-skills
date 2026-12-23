@@ -18,7 +18,7 @@ A song is in at most one workspace, so filing it somewhere moves it.
 - **File joined extensions, sounds, and stems afterwards**: `audio-full-song`, `sounds-create`, and `audio-stems-create` do not accept `workspace_id`, so file their returned clip IDs with `workspaces-update-clips(id: "<workspace_id>", add: [...])` (up to 50 clip IDs per call).
 - **Check existence before reusing**: Verify a saved `workspace_id` with `workspaces-list` if it might have been deleted on suno.com; ask the user before recreating a deleted workspace.
 
-Creating a workspace and filing songs cost no credits (see [mcp-api-mapping.md](mcp-api-mapping.md)). The MCP server cannot delete or rename a workspace; do that on suno.com. To trash, restore, or permanently delete individual clips, use [scripts/suno-music.py](../../scripts/suno-music.py) (only on explicit user instruction).
+Creating a workspace and filing songs cost no credits (see [mcp-api-mapping.md](mcp-api-mapping.md)). The MCP server cannot delete or rename a workspace; do that on suno.com. To trash, restore, or permanently delete individual clips, use [scripts/suno-music.py](../../scripts/suno-music.py) (for pre-existing library clips, explicit user instruction is always required; auto-cleanup applies only to newly generated, download-verified clips inside the default generation pipeline).
 
 ## Without the Server (Manual)
 
@@ -50,6 +50,6 @@ When an album is finished:
 ## Tips
 
 - **Thumbs up/down**: Use immediately during review
-  - Thumbs down on suno.com moves clips to Trash (Library → Trash → Delete Permanently). A dislike sent through the MCP server does not: the song stays in the library *(measured)*. To move clips to Trash, restore them, or permanently delete them from the CLI, use [scripts/suno-music.py](../../scripts/suno-music.py) (only when explicitly requested by the user).
+  - Thumbs down on suno.com moves clips to Trash (Library → Trash → Delete Permanently). A dislike sent through the MCP server does not: the song stays in the library *(measured)*. To move clips to Trash, restore them, or permanently delete them from the CLI, use [scripts/suno-music.py](../../scripts/suno-music.py) (always require explicit user instruction for existing library clips; auto-delete applies only to newly generated, download-verified clips in the default generation pipeline).
   - Thumbs up marks keepers
 - **Track correspondence**: Track title in Suno should match track title in markdown file

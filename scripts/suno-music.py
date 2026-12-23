@@ -151,7 +151,7 @@ def build_parser():
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Bypass monthly quota guard on counted routes and overwrite existing files",
+        help="Allow counted non-Studio routes (bypassing quota guard) and overwrite existing files",
     )
     parser.add_argument(
         "--dry-run",
@@ -539,16 +539,32 @@ def decide_download_route(audio_format, *, legacy_wav=False, features=None):
     return "web"
 
 
-def quota_guard(*, todo_count, usage, route, force=False):
-    """Guard counted routes ('legacy', 'web') against exceeding period download allowance."""
-    if route == "studio" or not usage:
-        return {"ok": True}
-    remaining = int(
-        usage["current_period_downloads_limit"] - usage["current_period_downloads_used"]
-    )
-    if todo_count > remaining and not force:
-        return {"ok": False, "remaining": remaining}
-    return {"ok": True, "remaining": remaining}
+def quota_guard(*, todo_count, usage, route, force=False, explicit_legacy=False):
+    """Guard counted routes ('legacy', 'web') against silent fallback or exceeding allowance."""
+    if route == "studio":
+        return {"ok": True, "quota_consumed": False}
+    remaining = None
+    if usage:
+        remaining = int(
+            usage["current_period_downloads_limit"] - usage["current_period_downloads_used"]
+        )
+    if force:
+        return {"ok": True, "remaining": remaining, "quota_consumed": True}
+    if remaining is not None and todo_count > remaining:
+        return {
+            "ok": False,
+            "reason": "quota_exceeded",
+            "remaining": remaining,
+            "quota_consumed": False,
+        }
+    if not explicit_legacy:
+        return {
+            "ok": False,
+            "reason": "counted_route_requires_force",
+            "remaining": remaining,
+            "quota_consumed": False,
+        }
+    return {"ok": True, "remaining": remaining, "quota_consumed": True}
 
 
 def interpret_studio_poll(response):
@@ -925,6 +941,7 @@ def build_plan(args):
             "route_mode": "legacy" if args.legacy_wav else "auto",
             "legacy_wav": bool(args.legacy_wav),
             "force": bool(args.force),
+            "allow_counted_fallback": bool(args.force),
             "endpoints": endpoints,
             "clip_ids": list(args.clip_ids),
             "count": len(args.clip_ids),
@@ -988,7 +1005,7 @@ def execute_download(args, token, auth_mode):
         usage = shape["usage"]
 
     route = decide_download_route(audio_format, legacy_wav=args.legacy_wav, features=features)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    counted_route = route != "studio"
 
     used_names = set()
     planned = []
@@ -1009,6 +1026,7 @@ def execute_download(args, token, auth_mode):
                     "status": "skipped",
                     "reason": "already_exists",
                     "route": route,
+                    "quota_consumed": False,
                     "format": audio_format,
                     "title": meta["title"],
                     "duration": meta["duration"],
@@ -1031,13 +1049,68 @@ def execute_download(args, token, auth_mode):
             usage=usage,
             route=route,
             force=args.force,
+            explicit_legacy=args.legacy_wav,
         )
         if not guard["ok"]:
-            raise SunoError(
-                f"{len(planned)} clip(s) to download exceeds remaining download allowance "
-                f"({guard['remaining']} left this period on the {route} route). "
-                "Pass --force to override."
-            )
+            remaining = guard.get("remaining")
+            blocked_items = [
+                {
+                    "clip_id": item["clip_id"],
+                    "status": "blocked",
+                    "reason": guard["reason"],
+                    "route": route,
+                    "quota_consumed": False,
+                    "format": audio_format,
+                    "title": item["title"],
+                    "duration": item["duration"],
+                    "path": str(item["path"]),
+                }
+                for item in planned
+            ]
+            blocked_report = {
+                "action": "download",
+                "status": "blocked",
+                "reason": guard["reason"],
+                "auth_mode": auth_mode,
+                "format": audio_format,
+                "route": route,
+                "quota_consumed": False,
+                "would_consume_quota": True,
+                "requires_force": True,
+                "remaining_allowance": remaining,
+                "out_dir": str(out_dir),
+                "usage": usage,
+                "count": len(results) + len(blocked_items),
+                "downloaded_count": 0,
+                "skipped_count": len(results),
+                "failed_count": 0,
+                "blocked_count": len(blocked_items),
+                "downloaded_ids": [],
+                "skipped_ids": [item["clip_id"] for item in results],
+                "failed_ids": [],
+                "blocked_ids": [item["clip_id"] for item in blocked_items],
+                "clips": [*results, *blocked_items],
+            }
+            if guard["reason"] == "counted_route_requires_force":
+                allowance_note = (
+                    f"{remaining} remaining this period"
+                    if remaining is not None
+                    else "remaining allowance unknown"
+                )
+                message = (
+                    f"Account lacks 'studio' access; falling back to the counted {route} route "
+                    f"would consume monthly download allowance ({allowance_note}). "
+                    "Confirm with the user and pass --force to allow counted downloads."
+                )
+            else:
+                message = (
+                    f"{len(planned)} clip(s) to download exceeds remaining download allowance "
+                    f"({remaining} left this period on the counted {route} route). "
+                    "Confirm with the user and pass --force to override."
+                )
+            raise DownloadError(message, report=blocked_report)
+
+        out_dir.mkdir(parents=True, exist_ok=True)
 
     auth_aborted = False
     for item in planned:
@@ -1051,6 +1124,7 @@ def execute_download(args, token, auth_mode):
                     "clip_id": clip_id,
                     "status": "failed",
                     "route": route,
+                    "quota_consumed": False,
                     "format": audio_format,
                     "title": item["title"],
                     "duration": item["duration"],
@@ -1085,6 +1159,7 @@ def execute_download(args, token, auth_mode):
                     "clip_id": clip_id,
                     "status": "downloaded",
                     "route": route,
+                    "quota_consumed": counted_route,
                     "format": audio_format,
                     "title": item["title"],
                     "duration": item["duration"],
@@ -1101,6 +1176,7 @@ def execute_download(args, token, auth_mode):
                     "clip_id": clip_id,
                     "status": "failed",
                     "route": route,
+                    "quota_consumed": False,
                     "format": audio_format,
                     "title": item["title"],
                     "duration": item["duration"],
@@ -1115,6 +1191,7 @@ def execute_download(args, token, auth_mode):
                     "clip_id": clip_id,
                     "status": "failed",
                     "route": route,
+                    "quota_consumed": False,
                     "format": audio_format,
                     "title": item["title"],
                     "duration": item["duration"],
@@ -1123,21 +1200,27 @@ def execute_download(args, token, auth_mode):
                 }
             )
 
-    downloaded_count = sum(1 for item in results if item["status"] == "downloaded")
-    skipped_count = sum(1 for item in results if item["status"] == "skipped")
+    downloaded_ids = [item["clip_id"] for item in results if item["status"] == "downloaded"]
+    skipped_ids = [item["clip_id"] for item in results if item["status"] == "skipped"]
     failed_items = [item for item in results if item["status"] == "failed"]
+    failed_ids = [item["clip_id"] for item in failed_items]
+    quota_consumed = bool(counted_route and downloaded_ids)
 
     report = {
         "action": "download",
         "auth_mode": auth_mode,
         "format": audio_format,
         "route": route,
+        "quota_consumed": quota_consumed,
         "out_dir": str(out_dir),
         "usage": usage,
         "count": len(results),
-        "downloaded_count": downloaded_count,
-        "skipped_count": skipped_count,
+        "downloaded_count": len(downloaded_ids),
+        "skipped_count": len(skipped_ids),
         "failed_count": len(failed_items),
+        "downloaded_ids": downloaded_ids,
+        "skipped_ids": skipped_ids,
+        "failed_ids": failed_ids,
         "clips": results,
     }
     if failed_items:
@@ -1244,11 +1327,16 @@ def format_text_output(result):
     if result.get("dry_run"):
         if result["action"] == "download":
             if result["route_mode"] == "legacy":
-                route_desc = "legacy (forced by --legacy-wav)"
-            elif result["format"] == "wav":
-                route_desc = "auto (Studio if account has 'studio' feature, else Legacy WAV)"
+                route_desc = "legacy (forced by --legacy-wav) [counted route]"
+            elif result["force"]:
+                fallback = "Legacy WAV" if result["format"] == "wav" else "Web download"
+                route_desc = (
+                    f"auto (Studio uncounted if available, else counted {fallback} allowed by --force)"
+                )
             else:
-                route_desc = "auto (Studio if account has 'studio' feature, else Web download)"
+                route_desc = (
+                    "studio-only (uncounted Studio route; blocks counted fallback unless --force)"
+                )
             lines = [
                 f"Dry run (download): {result['count']} clip(s) as .{result['format']}",
                 f"Output directory: {result['out_dir']}",
@@ -1270,8 +1358,9 @@ def format_text_output(result):
 
     action = result["action"]
     if action == "download":
+        quota_label = "monthly quota consumed" if result.get("quota_consumed") else "no quota consumed"
         lines = [
-            f"Download ({result['format']}, {result['route']} route -> {result['out_dir']}): "
+            f"Download ({result['format']}, {result['route']} route, {quota_label} -> {result['out_dir']}): "
             f"{result['downloaded_count']} downloaded, {result['skipped_count']} skipped"
         ]
         for item in result["clips"]:

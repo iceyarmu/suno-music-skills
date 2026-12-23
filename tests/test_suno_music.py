@@ -525,19 +525,55 @@ class SunoMusicTests(unittest.TestCase):
         self.assertEqual(output["action"], "download")
         self.assertEqual(output["format"], "mp3")
         self.assertEqual(output["route"], "studio")
+        self.assertFalse(output["quota_consumed"])
         self.assertEqual(output["downloaded_count"], 1)
+        self.assertEqual(output["downloaded_ids"], [CLIP_UUID_1])
+        self.assertEqual(output["skipped_ids"], [])
+        self.assertEqual(output["failed_ids"], [])
+        self.assertFalse(output["clips"][0]["quota_consumed"])
         self.assertEqual(output["clips"][0]["path"], str(saved.resolve()))
 
-    def test_download_mp3_web_route_mpeg_sync_and_metadata_fallback(self):
+    def test_download_mp3_web_route_blocks_without_force_and_allows_with_force(self):
         out_dir = self.root / "web-mp3"
         mp3_payload = make_mp3_bytes(id3=False)
         signed_url = f"https://{S3_HOST}/web/{CLIP_UUID_1}.mp3?sig=1"
-        sleeps = []
 
+        # Without --force: non-Studio counted fallback is blocked before any download API call
+        code_blocked = self.invoke(
+            "--download",
+            CLIP_UUID_1,
+            "--out",
+            str(out_dir),
+            "--token",
+            TEST_TOKEN,
+            "--json",
+            outcomes=[
+                make_http_response(make_billing_payload(has_studio=False, used=5, limit=20)),
+                make_http_response({"detail": "not found"}, status=404),
+            ],
+        )
+        self.assertEqual(code_blocked, 1)
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(out_dir.exists())
+        blocked = json.loads(self.stdout)
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["reason"], "counted_route_requires_force")
+        self.assertEqual(blocked["route"], "web")
+        self.assertFalse(blocked["quota_consumed"])
+        self.assertTrue(blocked["would_consume_quota"])
+        self.assertTrue(blocked["requires_force"])
+        self.assertEqual(blocked["remaining_allowance"], 15)
+        self.assertEqual(blocked["blocked_ids"], [CLIP_UUID_1])
+        self.assertEqual(blocked["downloaded_ids"], [])
+        self.assertIn("--force", self.stderr)
+
+        # With --force: proceeds on counted web route and marks quota_consumed=True
+        sleeps = []
         with patch.object(suno.time, "sleep", side_effect=sleeps.append):
             code = self.invoke(
                 "--download",
                 CLIP_UUID_1,
+                "--force",
                 "--out",
                 str(out_dir),
                 "--token",
@@ -563,6 +599,9 @@ class SunoMusicTests(unittest.TestCase):
         output = json.loads(self.stdout)
         self.assertEqual(output["route"], "web")
         self.assertEqual(output["format"], "mp3")
+        self.assertTrue(output["quota_consumed"])
+        self.assertEqual(output["downloaded_ids"], [CLIP_UUID_1])
+        self.assertTrue(output["clips"][0]["quota_consumed"])
 
     def test_download_m4a_validation_and_bad_signature_cleans_part(self):
         out_dir = self.root / "m4a-dir"
@@ -594,14 +633,16 @@ class SunoMusicTests(unittest.TestCase):
         saved = out_dir / f"Velvet Echo - {CLIP_UUID_1[:8]}.m4a"
         self.assertTrue(saved.exists())
         self.assertEqual(saved.read_bytes(), m4a_payload)
+        self.assertFalse(json.loads(self.stdout)["quota_consumed"])
 
-        # Invalid M4A payload (missing ftyp box) fails and removes .part
+        # Invalid M4A payload (missing ftyp box) fails on forced web route and removes .part
         bad_dir = self.root / "m4a-bad"
         code2 = self.invoke(
             "--download",
             CLIP_UUID_2,
             "--format",
             "m4a",
+            "--force",
             "--out",
             str(bad_dir),
             "--token",
@@ -690,6 +731,7 @@ class SunoMusicTests(unittest.TestCase):
         output = json.loads(self.stdout)
         self.assertEqual(output["route"], "studio")
         self.assertEqual(output["format"], "wav")
+        self.assertFalse(output["quota_consumed"])
         self.assertTrue(output["clips"][0]["id_verified"])
 
     def test_download_wav_legacy_auto_fallback_and_explicit_flag(self):
@@ -698,13 +740,39 @@ class SunoMusicTests(unittest.TestCase):
         signed_url = f"https://{S3_HOST}/legacy/{CLIP_UUID_1}.wav?Signature=abc"
         sleeps = []
 
-        # Case 1: Account has no studio feature -> auto fallback to legacy WAV route
+        # Case 1a: Account has no studio feature -> blocked by default without --force
+        code_blocked = self.invoke(
+            "--download",
+            CLIP_UUID_1,
+            "--format",
+            "wav",
+            "--out",
+            str(out_dir),
+            "--token",
+            TEST_TOKEN,
+            "--json",
+            outcomes=[
+                make_http_response(make_billing_payload(has_studio=False, used=2, limit=20)),
+                make_http_response({"title": "Legacy Auto", "metadata": {"duration": 1.0}}),
+            ],
+        )
+        self.assertEqual(code_blocked, 1)
+        self.assertEqual(len(self.calls), 2)
+        blocked_out = json.loads(self.stdout)
+        self.assertEqual(blocked_out["status"], "blocked")
+        self.assertEqual(blocked_out["reason"], "counted_route_requires_force")
+        self.assertEqual(blocked_out["route"], "legacy")
+        self.assertFalse(blocked_out["quota_consumed"])
+        self.assertTrue(blocked_out["would_consume_quota"])
+
+        # Case 1b: Account has no studio feature + --force -> proceeds on legacy WAV route
         with patch.object(suno.time, "sleep", side_effect=sleeps.append):
             code = self.invoke(
                 "--download",
                 CLIP_UUID_1,
                 "--format",
                 "wav",
+                "--force",
                 "--out",
                 str(out_dir),
                 "--token",
@@ -729,9 +797,10 @@ class SunoMusicTests(unittest.TestCase):
         self.assertEqual(self.calls[3]["target"], f"/api/gen/{CLIP_UUID_1}/wav_file/")
         output = json.loads(self.stdout)
         self.assertEqual(output["route"], "legacy")
+        self.assertTrue(output["quota_consumed"])
         self.assertTrue(output["clips"][0]["id_verified"])
 
-        # Case 2: Account HAS studio feature, but --legacy-wav forces legacy route
+        # Case 2: Account HAS studio feature, and explicit --legacy-wav runs within quota
         out_dir2 = self.root / "wav-legacy-forced"
         code2 = self.invoke(
             "--download",
@@ -754,7 +823,9 @@ class SunoMusicTests(unittest.TestCase):
         )
         self.assertEqual(code2, 0)
         self.assertEqual(self.calls[2]["target"], f"/api/gen/{CLIP_UUID_1}/convert_wav/")
-        self.assertEqual(json.loads(self.stdout)["route"], "legacy")
+        out2 = json.loads(self.stdout)
+        self.assertEqual(out2["route"], "legacy")
+        self.assertTrue(out2["quota_consumed"])
 
     def test_download_quota_guard_blocks_and_force_allows(self):
         out_dir = self.root / "quota"
@@ -781,7 +852,7 @@ class SunoMusicTests(unittest.TestCase):
         self.assertIn("allowance", self.stderr)
         self.assertIn("--force", self.stderr)
 
-        # Web MP3 route (no studio access) is also guarded
+        # Web MP3 route (no studio access, remaining == 0) emits quota_exceeded in --json
         code_web = self.invoke(
             "--download",
             CLIP_UUID_1,
@@ -789,6 +860,7 @@ class SunoMusicTests(unittest.TestCase):
             str(out_dir),
             "--token",
             TEST_TOKEN,
+            "--json",
             outcomes=[
                 make_http_response(
                     make_billing_payload(has_studio=False, used=20, limit=20, additional=7)
@@ -799,6 +871,12 @@ class SunoMusicTests(unittest.TestCase):
         self.assertEqual(code_web, 1)
         self.assertEqual(len(self.calls), 2)
         self.assertIn("allowance", self.stderr)
+        web_blocked = json.loads(self.stdout)
+        self.assertEqual(web_blocked["status"], "blocked")
+        self.assertEqual(web_blocked["reason"], "quota_exceeded")
+        self.assertEqual(web_blocked["route"], "web")
+        self.assertFalse(web_blocked["quota_consumed"])
+        self.assertEqual(web_blocked["remaining_allowance"], 0)
 
         # --force bypasses quota guard on legacy WAV route
         wav_payload = make_wav_bytes(duration_seconds=1.0, embedded_clip_id=CLIP_UUID_1)
@@ -977,7 +1055,12 @@ class SunoMusicTests(unittest.TestCase):
         self.assertEqual(data["action"], "download")
         self.assertEqual(data["format"], "mp3")
         self.assertEqual(data["route_mode"], "auto")
+        self.assertFalse(data["allow_counted_fallback"])
         self.assertEqual(data["clip_ids"], [CLIP_UUID_1, CLIP_UUID_2])
+
+        code_text = self.invoke("--download", CLIP_UUID_1, "--dry-run")
+        self.assertEqual(code_text, 0)
+        self.assertIn("studio-only", self.stdout)
 
         code_wav = self.invoke(
             "--download",
@@ -1089,6 +1172,71 @@ class SunoMusicTests(unittest.TestCase):
         self.assertIn("HTTP 302", self.stderr)
         self.assertIn("not followed", self.stderr)
         self.assertEqual(list(out_dir.glob("*")), [])
+
+    def test_download_partial_failure_separates_downloaded_and_failed_ids(self):
+        out_dir = self.root / "partial-mp3"
+        mp3_payload = make_mp3_bytes(id3=True)
+        signed_1 = f"https://{S3_HOST}/studio/{CLIP_UUID_1}.mp3?sig=1"
+        signed_2 = f"https://{S3_HOST}/studio/{CLIP_UUID_2}.mp3?sig=2"
+
+        code = self.invoke(
+            "--download",
+            CLIP_UUID_1,
+            CLIP_UUID_2,
+            "--out",
+            str(out_dir),
+            "--token",
+            TEST_TOKEN,
+            "--json",
+            outcomes=[
+                make_http_response(make_billing_payload(has_studio=True)),
+                make_http_response({"title": "Good Track"}),
+                make_http_response({"title": "Corrupt Track"}),
+                make_http_response({"ok": True, "status": "ready", "download_url": signed_1}),
+                make_http_response(mp3_payload, headers={"Content-Type": "audio/mpeg"}),
+                make_http_response({"ok": True, "status": "ready", "download_url": signed_2}),
+                make_http_response(b"<html>corrupt</html>"),
+            ],
+        )
+        self.assertEqual(code, 1)
+        report = json.loads(self.stdout)
+        self.assertEqual(report["route"], "studio")
+        self.assertFalse(report["quota_consumed"])
+        self.assertEqual(report["downloaded_count"], 1)
+        self.assertEqual(report["failed_count"], 1)
+        self.assertEqual(report["downloaded_ids"], [CLIP_UUID_1])
+        self.assertEqual(report["failed_ids"], [CLIP_UUID_2])
+        self.assertTrue((out_dir / f"Good Track - {CLIP_UUID_1[:8]}.mp3").exists())
+        self.assertFalse((out_dir / f"Corrupt Track - {CLIP_UUID_2[:8]}.mp3").exists())
+        self.assertEqual(list(out_dir.glob("*.part")), [])
+
+    def test_download_non_studio_all_skipped_does_not_block_or_consume_quota(self):
+        out_dir = self.root / "non-studio-skip"
+        out_dir.mkdir()
+        existing = out_dir / f"Already Here - {CLIP_UUID_1[:8]}.mp3"
+        existing.write_bytes(make_mp3_bytes(id3=True))
+
+        code = self.invoke(
+            "--download",
+            CLIP_UUID_1,
+            "--out",
+            str(out_dir),
+            "--token",
+            TEST_TOKEN,
+            "--json",
+            outcomes=[
+                make_http_response(make_billing_payload(has_studio=False, used=20, limit=20)),
+                make_http_response({"title": "Already Here"}),
+            ],
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.calls), 2)
+        report = json.loads(self.stdout)
+        self.assertEqual(report["route"], "web")
+        self.assertFalse(report["quota_consumed"])
+        self.assertEqual(report["skipped_ids"], [CLIP_UUID_1])
+        self.assertEqual(report["downloaded_ids"], [])
+        self.assertFalse(report["clips"][0]["quota_consumed"])
 
 
 if __name__ == "__main__":
