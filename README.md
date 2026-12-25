@@ -18,7 +18,7 @@ It brings three capabilities together into a single progressive-disclosure skill
 
 When you ask the agent to generate music without specifying a different workflow, `suno-music` executes a 3-step closed loop by default:
 
-1. **Generate** — Draft/QC lyrics & style prompt, confirm song-credit cost (`--mcp-call account-usage`), and generate via official remote Suno MCP (`--mcp-call audio-create` → `--mcp-call audio-wait`) using shared `~/.config/suno-tokens.txt`.
+1. **Generate** — Draft/QC lyrics & style prompt and generate directly via official remote Suno MCP (`--mcp-call audio-create` → `--mcp-call audio-wait`, shared `~/.config/suno-tokens.txt`), concisely reporting credits spent and remaining balance without pausing for routine credit confirmation.
 2. **Download MP3 Locally (Zero Download Quota)** — Run `scripts/suno-music.py --download <clip_ids...> --out ./downloads --json` (auto-reads `~/.config/suno-cookie.txt`, default `--format mp3`, Studio route `GET /api/studio/clip/{id}/download?format=mp3`, `quota_consumed: false`). If your account lacks `studio` access, the CLI **blocks by default** so the agent stops and asks before consuming monthly download quota with `--force`.
 3. **Permanently Delete Cloud Copies** — Only after local `.mp3` files pass integrity verification (`downloaded_ids`), permanently delete those newly generated cloud clips via `scripts/suno-music.py --delete <verified_ids...>` (unless you asked to keep cloud copies, use Trash, or download WAV/M4A). Clips that fail download or verification are **never** deleted, and pre-existing library clips are **never** trashed or deleted without explicit instruction.
 
@@ -80,7 +80,7 @@ The repository root is the Skill directory. Place or symlink this repository ins
 
 Agents follow [SKILL.md](SKILL.md):
 - Load genre guides, Suno craft docs, and workflow guides on demand without flooding context.
-- Confirm settings and estimated credit costs (`account-usage` / `dry_run: true`) before spending song or Visuals credits, and never auto-pick keepers or publish songs.
+- Execute explicit generation/cover/extend/SFX/stem/Visuals requests directly without pausing for credit-cost confirmation, reporting credits spent and remaining balance concisely (confirming beforehand only for multi-call paid batches, exceeding a user-set budget, unrequested Max Mode, counted non-Studio `--force` downloads, or pre-existing library `--trash`/`--delete`), and never auto-pick keepers or publish songs.
 - Execute the default 3-step pipeline (**Generate → Zero-quota MP3 download → Permanent cloud delete of verified newly generated clips**) unless you ask to keep cloud copies; never delete failed downloads, stop before any counted non-Studio download fallback, and never `--trash`/`--delete` pre-existing library clips without explicit instruction.
 
 ---

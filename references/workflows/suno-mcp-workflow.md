@@ -22,7 +22,11 @@ Before any Suno MCP action:
    - `download_credits_remaining` (download credits)
    - `visuals_credits_remaining` (Visuals credits)
    If unauthenticated, check `--mcp-status` and ask the user to complete `--mcp-login` (or `--mcp-login --manual` + `--mcp-login-finish`).
-4. **Never spend credits without explicit approval**: State the exact action, settings (especially `Max Mode` 2× cost or Visuals `dry_run` quote), estimated cost, and remaining balance — then wait for an explicit "yes". Silence is never approval.
+4. **Execute explicit requests directly (confirm only on exceptions)**: When the user explicitly asks to generate music, covers, extensions, speech, sound effects, stems, or Visuals, call the tool directly without stopping to confirm credit costs first, and briefly report credits spent and remaining balance upon submission or completion. Confirm beforehand **only** when:
+   - launching multiple paid calls in a single batch, or when the cost would exceed a credit budget explicitly set by the user;
+   - enabling `Max Mode` (~2× credits) without the user asking for it;
+   - running `--trash` / irreversible `--delete` on pre-existing library clips (keep Tier 2/3 deletion safety boundaries and never delete failed downloads);
+   - passing `--force` to bypass the non-Studio counted download route guard.
 5. **Never decide for the user**: Do not pick the final keeper, mark a song final, dislike rejected takes, or publish (`visibility: "public"`) unless explicitly asked.
 6. **Always use idempotency keys**: Generate a unique `idempotency_key` before every paid write call and reuse the exact same key only on a single timeout retry.
 
@@ -33,22 +37,16 @@ Before any Suno MCP action:
 ### Step A — Gate & Preflight
 Confirm the lyrics/prompt pass [songwriting-and-review.md](songwriting-and-review.md) § 7, check `account-usage`, verify the chosen `model` is in `allowed_models`, and drop `controls.advanced` fields (`weirdness`, `style_influence`, `audio_influence`, `negative_style`, `vocal_gender`) with a clear notice if the user's plan lacks `controls.advanced`.
 
-### Step B — Confirm Summary & Cost
-Show a concise summary before calling any create tool:
-- **Kind & Tool**: Original (`audio-create`), Cover (`audio-covers-create`), Spoken Word (`speech-create`), or MIDI sketch (`audio-create` with `midi_upload_id`)
-- **Settings**: Model, `Variety: Off (0)`, `Max Mode` (if On, explicitly note ~2× credits), sliders, duration, exclusions, Voice (if used), Workspace (if filing)
-- **Cost**: ~10 song credits (~20 with Max Mode) for **2 takes** + current balance
-
-### Step C — Submit, Poll, Report
+### Step B — Submit, Poll, Report
 1. Optionally create/find a workspace first (free: `workspaces-create` or `workspaces-list`) and pass `workspace_id` (only needed if the user asks to keep clips in the cloud).
-2. Write the creation payload (including a unique `idempotency_key`) to a temp JSON file and call via `python3 scripts/suno-music.py --mcp-call audio-create --args-file /tmp/suno_create.json --json` (or `audio-covers-create` / `speech-create`).
+2. Unless a confirmation exception applies (multi-call paid batch, exceeding a user-set budget, or unrequested `Max Mode`), write the creation payload (including a unique `idempotency_key`) to a temp JSON file and call directly via `python3 scripts/suno-music.py --mcp-call audio-create --args-file /tmp/suno_create.json --json` (or `audio-covers-create` / `speech-create`).
    - `402` (out of credits) → call `account-upgrade`, share the link, stop.
    - `403` (plan/feature restriction) → name the missing feature and offer to retry without optional flags or fall back to `suno.com`.
    - `400` (content check) → quote Suno's message verbatim and stop.
 3. Poll `python3 scripts/suno-music.py --mcp-call audio-wait --args-json '{"ids":[...],"until":"complete"}' --json` repeatedly until complete (returns every ~50s; songs usually finish in 1–3 minutes) and collect the generated `clip_id` list.
-4. Call `python3 scripts/suno-music.py --mcp-call account-usage --json` again to record exact credits spent (`before − after`).
+4. Call `python3 scripts/suno-music.py --mcp-call account-usage --json` to report exact credits spent and remaining balance (`before − after`, or current remaining balance).
 
-### Step D — Default Post-Generation Pipeline (Zero-Quota MP3 Download → Permanent Cloud Delete)
+### Step C — Default Post-Generation Pipeline (Zero-Quota MP3 Download → Permanent Cloud Delete)
 Unless the user explicitly asked to keep the generated songs in the cloud, audition in the browser first, move them to Trash, or download WAV/M4A instead, immediately complete the local-delivery closed loop:
 
 1. **Resolve credentials**: `scripts/suno-music.py` automatically reads `~/.config/suno-cookie.txt` (`0600`) when `--token` / `--cookie` / `--cookie-file` is omitted (and atomically writes back validated new cookies or Clerk-rotated `__client` values with `0600` permissions after Clerk exchange succeeds). Otherwise, extract a short-lived Bearer JWT (`--token`) or `__client` Cookie (`--cookie` / `--cookie-file`) from the user's open signed-in `suno.com` tab (never read/write `.env` or echo secrets).
@@ -110,12 +108,11 @@ Use when a take is nearly right and only needs a targeted fix (≤ 5 changes; 10
 Use when a take cuts off early or you want to replace everything after a chosen timestamp (10 song credits, 2 continuations; joining is free).
 
 1. Confirm `generate.extend` is in `account-usage.features`.
-2. Choose `continue_at` (seconds) at the **end of a sung line** (mid-phrase cuts leave an audible seam). If the user names a lyric line rather than a timestamp, you can ask `audio-listen` (free) where that line ends and confirm the timestamp with the user.
-3. Confirm cost (~10 song credits, ~20 with Max Mode) and get approval.
-4. Call `audio-extensions-create(id, continue_at, lyrics, style, negative_style?, model?, max_mode?, controls?, voice_id?, workspace_id?, idempotency_key)` — omit `duration` and `vocal_gender`.
-5. Poll `audio-wait` for both continuations.
-6. Call `audio-full-song(id: <continuation_id>)` (free) on each continuation with its own idempotency key, then poll `audio-wait` so the user can compare complete songs.
-7. File the joined songs into the project workspace via `workspaces-update-clips` (`audio-full-song` does not auto-file).
+2. Choose `continue_at` (seconds) at the **end of a sung line** (mid-phrase cuts leave an audible seam). If the user names a lyric line rather than a timestamp, you can ask `audio-listen` (free) where that line ends.
+3. Call `audio-extensions-create(id, continue_at, lyrics, style, negative_style?, model?, max_mode?, controls?, voice_id?, workspace_id?, idempotency_key)` directly — omit `duration` and `vocal_gender` (confirm beforehand only if enabling unrequested `Max Mode` or running a multi-call paid batch / exceeding a user-set budget).
+4. Poll `audio-wait` for both continuations.
+5. Call `audio-full-song(id: <continuation_id>)` (free) on each continuation with its own idempotency key, then poll `audio-wait` so the user can compare complete songs.
+6. File the joined songs into the project workspace via `workspaces-update-clips` (`audio-full-song` does not auto-file) and briefly report credits spent and remaining balance.
 
 ---
 
@@ -126,7 +123,7 @@ Creates 2 short (~20s) SFX/ambience clips or seamless loops for **2 song credits
 1. Write a clear `description` (≤ 500 chars; add `"no music"` for pure SFX/ambience).
 2. Set `loop: true` for seamless loops, `false` for one-shots.
 3. Only pass `tempo` / `key` for musical loops (drums, bass riffs, risers) — omit for pure ambience so Suno doesn't add instruments.
-4. Confirm 2-credit cost → call `sounds-create` → `audio-wait` → optionally file into workspace with `workspaces-update-clips`.
+4. Call `sounds-create` directly → `audio-wait` → optionally file into workspace with `workspaces-update-clips`, and briefly report credits spent (~2) and remaining balance.
 5. Share both links (the two takes can differ significantly).
 
 ---
@@ -145,15 +142,15 @@ Requires Pro/Premier (`voices` in `account-usage.features`). Listing and configu
 
 Visuals require a paid plan and spend **Visuals credits**. Full details & measured prices: [../suno/mcp-api-mapping.md](../suno/mcp-api-mapping.md) § Visuals.
 
-- **Always price paid Visuals first with `dry_run: true`**: Applies to `image-create`, `video-create`, and `sequence-generate`. State exact quoted Visuals credits and live balance, then wait for user approval before running without `dry_run`.
+- **Execute explicit single Visuals requests directly**: Applies to `image-create`, `video-create`, and `sequence-generate`. Call directly and briefly report Visuals credits spent and remaining balance; use `dry_run: true` only when the user asks for a quote or before launching a multi-call paid batch / potentially exceeding a user-set budget (never drop `dry_run` to bypass an error on a quote call).
 - **Always pass `model` explicitly**: `image-1` (1 credit) instead of default `image-4` (50 credits); `video-1` (15 credits/sec, 480p) instead of default `video-2` (30 credits/sec, 720p) unless the user asks for higher.
 - **Check song unlock first**: Before rendering a lyric video (`video-assemble` with `lyrics: true`, free) or exporting a Sequence (`sequence-export`, free), call `audio-download(id, format: "mp3")` **without** `confirm` to check whether the song is unlocked — `visuals-download` returns `403 clip_not_unlocked` on locked songs.
 - **Music Video Sequence order**:
-  1. `audio-analysis` (beat/section map) + estimate total clip cost upfront.
+  1. `audio-analysis` (beat/section map) + estimate total clip cost upfront if multiple paid batches will be needed.
   2. Agree on visual look, cast, and storyboard with the user.
-  3. `sequence-create` (free) → `sequence-generate(step: "keyframes", model: "image-1")` in batches of ≤8 (`dry_run` first).
+  3. `sequence-create` (free) → `sequence-generate(step: "keyframes", model: "image-1")` in batches of ≤8 (use `dry_run: true` and confirm first if running multiple paid calls in a batch or when the user asks for a quote).
   4. `sequence-export` (free) to review the **animatic** before paying for motion clips.
-  5. `sequence-generate(step: "clips", model: "video-1")` only for shots the user selects (`dry_run` first) → `sequence-export` → `visuals-download`.
+  5. `sequence-generate(step: "clips", model: "video-1")` for the shots the user selects (use `dry_run: true` and confirm first for multi-call batches or when quoted on request) → `sequence-export` → `visuals-download`.
 
 ---
 
@@ -180,7 +177,7 @@ python3 scripts/suno-music.py --download <clip_id_1> --format m4a --out ./downlo
 ```
 
 ### Splitting Stems (`audio-stems-create`)
-- Cost: **50 song credits** for `mode: "twelve"` (12 parts × 2 takes = 24 clips) or **10 song credits** for `mode: "two"` (vocals + instrumental). Confirm cost first.
+- Cost: **50 song credits** for `mode: "twelve"` (12 parts × 2 takes = 24 clips) or **10 song credits** for `mode: "two"` (vocals + instrumental). Execute explicit requests directly and briefly report credits spent and remaining balance (confirm beforehand only for multi-call batches or exceeding a user-set budget).
 - Poll `audio-stems-retrieve(id, group_id)` every ~20s until done.
 - Keep **only `take: 1`** (never mix take 1 and take 2). File all generated stem clips into the project workspace via `workspaces-update-clips`, then download the chosen stem clip IDs with `scripts/suno-music.py --download --format wav`.
 

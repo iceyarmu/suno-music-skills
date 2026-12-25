@@ -51,7 +51,7 @@ Before invoking Suno MCP tools in a session:
 1. **Use known documented tool names directly**: Call high-frequency tools directly via `python3 scripts/suno-music.py --mcp-call <tool>` (use `--args-file <path>` for complex or multi-line lyrics JSON). Avoid dumping all tool schemas up front.
 2. **Check auth or refresh failures**: If `--mcp-status` reports missing/expired tokens without `refresh_token`, or `--mcp-call` returns an auth error after automatic refresh retry, ask the user to re-authenticate via `python3 scripts/suno-music.py --mcp-login` (or `--mcp-login --manual` + `--mcp-login-finish`) and offer the manual `suno.com` fallback.
 3. **Read the account once** with `python3 scripts/suno-music.py --mcp-call account-usage --json`: capture `allowed_models`, `features`, `suno_account.credits_remaining`, `suno_account.download_credits_remaining`, `suno_account.visuals_credits_remaining`, and `suno_account.plan.name`.
-4. **Trust the live tool schema on demand**: If a call fails for an unknown/changed argument or you need an unfamiliar tool, run `python3 scripts/suno-music.py --mcp-tools` (compact catalog) or `python3 scripts/suno-music.py --mcp-tools <tool_name>` (exact live `inputSchema`). If a call fails for an unknown argument, drop/adjust that argument per the live schema, inform the user, and retry once. **Exception**: never drop `dry_run` on a Visuals tool — doing so would spend credits unpriced.
+4. **Trust the live tool schema on demand**: If a call fails for an unknown/changed argument or you need an unfamiliar tool, run `python3 scripts/suno-music.py --mcp-tools` (compact catalog) or `python3 scripts/suno-music.py --mcp-tools <tool_name>` (exact live `inputSchema`). If a call fails for an unknown argument, drop/adjust that argument per the live schema, inform the user, and retry once. **Exception**: if you explicitly ran a `dry_run: true` quote call for Visuals, never drop `dry_run` to bypass an error.
 5. **Live server updates automatically**: Because `scripts/suno-music.py` speaks standard MCP Streamable HTTP directly to `https://api.suno.com/mcp`, new Suno tools and schema updates are immediately visible via `--mcp-tools` with no client restart or code change.
 
 ---
@@ -120,7 +120,7 @@ Choose the Suno MCP tool by generation kind:
 | Weirdness / Style Influence | `controls.weirdness` / `controls.style_influence` | Float `0.00`–`1.00` (convert 0–100 UI scale by dividing by 100) |
 | Variety | `controls.variety` | Integer `0` (Off), `1` (Normal), `2` (High), `3` (Extra), `4` (Max). Always send `0` for engineered Style Boxes so Suno does not apply a model default that rewrites your prompt |
 | Workspace | `workspace_id` | Optional workspace UUID to file the generated clips automatically |
-| Idempotency | `idempotency_key` | Unique key per user-approved request; reuse on timeout retry |
+| Idempotency | `idempotency_key` | Unique key per paid request; reuse on timeout retry |
 
 **Feature grants**: Sliders (`controls.weirdness`, `controls.style_influence`, `controls.audio_influence`), `negative_style`, and `vocal_gender` require `controls.advanced` in `account-usage.features`. `controls.variety` does not. If `controls.advanced` is absent on the user's plan, drop those arguments and inform the user before submitting.
 
@@ -257,7 +257,7 @@ Free, advisory verification of a generated take against your intended lyrics, te
 
 Visuals require a paid plan and spend **Visuals credits** (separate from song credits).
 
-### Paid Visuals Tools (ALWAYS price with `dry_run: true` first)
+### Paid Visuals Tools
 
 | Tool | Output | Measured / Listed Price |
 |---|---|---|
@@ -266,7 +266,7 @@ Visuals require a paid plan and spend **Visuals credits** (separate from song cr
 | `sequence-generate` | Keyframes (`step: "keyframes"`) or clips (`step: "clips"`) for up to 8 shots/call | Same per-shot / per-billed-second prices (seconds round up per shot) |
 
 - Always specify `model` explicitly (`image-1` or `video-1` unless user asks for higher) — omitting `model` falls back to Suno's most expensive default.
-- Always run with `dry_run: true` first to get the exact credit quote and live `visuals_credits_remaining`, state the cost, and wait for user approval before running without `dry_run`.
+- For explicit single Visuals requests, execute directly and briefly report Visuals credits spent and remaining balance. Use `dry_run: true` only when the user asks for a quote or before launching a multi-call paid batch / potentially exceeding a user-set budget (never drop `dry_run` to bypass an error on a quote call).
 
 ### Free Visuals Tools *(measured)*
 

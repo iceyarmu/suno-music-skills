@@ -18,7 +18,7 @@
 
 当你要求 Agent 生成音乐且未另行指定其他流程（如“保留在云端”“只生成不删”“移入回收站”“下载 WAV/M4A”）时，`suno-music` 默认直接执行以下三步闭环：
 
-1. **生成音乐** — 完成作词与风格 Prompt 质检、通过 `scripts/suno-music.py --mcp-call account-usage --json` 确认余额与歌曲积分消耗后，直接用 `--mcp-call audio-create` → `--mcp-call audio-wait`（共享 `~/.config/suno-tokens.txt`）生成歌曲并获取 `clip_id` 列表；
+1. **生成音乐** — 完成作词与风格 Prompt 质检后，直接通过 `--mcp-call audio-create` → `--mcp-call audio-wait`（共享 `~/.config/suno-tokens.txt`）生成歌曲并获取 `clip_id` 列表，提交或完成后简要告知消耗积分与余额，无需每次生成前停下来确认；
 2. **不扣额度下载 MP3 到本地** — 自动读取 `~/.config/suno-cookie.txt`（或浏览器会话 Token/Cookie），执行 `scripts/suno-music.py --download <clip_ids...> --out ./downloads --json`（默认 `--format mp3`，走 Studio 路由 `GET /api/studio/clip/{id}/download?format=mp3`，**不扣减月度下载额度**，`quota_consumed: false`）。若账号无 `studio` 权限，脚本默认拦截并中止，Agent 会先停下来告知用户再决定是否传 `--force`；
 3. **永久删除云端副本** — 仅在确认本地 `.mp3` 已落盘且通过格式校验（`downloaded_ids`）后，复用同一会话凭据执行 `scripts/suno-music.py --delete <verified_ids...>` 永久清理本次新生成的云端副本，并汇报本地路径与已清理的 `clip_id`。任何下载或校验失败的歌曲**绝不**删除；用户既有曲库里的历史歌曲未经明确指令**严禁** `--trash` 或 `--delete`。
 
@@ -80,7 +80,7 @@ python3 scripts/suno-music.py --mcp-logout
 
 Agent 会严格遵守 [SKILL.md](SKILL.md)：
 - 按需渐进读取流派库、Suno 技术参考和工作流文档，避免无谓上下文膨胀；
-- 消耗积分前先通过 `account-usage` / `dry_run: true` 说明配置与预估消耗并等待用户明确确认，不替用户挑选最终保留版本或公开发布；
+- 用户明确要求生成歌曲、改编、续写、音效、分轨或 Visuals 时直接执行并简要汇报积分消耗与余额，不再每次停下来确认（仅在一次批量发起多次付费调用/超出用户明确预算、未经要求开启 Max Mode、非 Studio 计次下载 `--force`、或对历史曲库执行 `--trash`/`--delete` 时先确认）；不替用户挑选最终保留版本或公开发布；
 - 默认按 **生成音乐 → 不扣额度下载 MP3 → 永久删除已校验新歌云端副本** 三步闭环执行（除非用户要求保留云端或另行指定）；下载失败或遇非 Studio 计费路由拦截时绝不删除云端副本，对历史曲库歌曲未经明确指令绝不执行 `--trash` 或 `--delete`。
 
 ---
