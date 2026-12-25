@@ -1,6 +1,7 @@
 """Offline unit tests using real HTTPResponse parsing without external network calls."""
 
 import base64
+import hashlib
 import http.client
 import importlib.util
 import io
@@ -8,11 +9,14 @@ import json
 import os
 import struct
 import tempfile
+import threading
+import time
 import unittest
 import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("suno_music", ROOT / "scripts/suno-music.py")
@@ -28,6 +32,83 @@ EXCHANGED_JWT = "eyJhbGciOiJSUzI1NiJ9.exchanged-session-jwt-secret.sig"
 CLIP_UUID_1 = "11111111-2222-3333-4444-555555555555"
 CLIP_UUID_2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 S3_HOST = "suno-data-uploads.s3.amazonaws.com"
+MCP_ACCESS_1 = "suno-oauth-access-token-secret-v1"
+MCP_ACCESS_2 = "suno-oauth-access-token-secret-v2"
+MCP_REFRESH_1 = "suno-oauth-refresh-token-secret-v1"
+MCP_REFRESH_2 = "suno-oauth-refresh-token-secret-v2"
+MCP_CLIENT_SECRET = "suno-oauth-dcr-client-secret-value"
+MCP_AUTH_CODE = "suno-oauth-authorization-code-secret"
+
+
+def make_oauth_prm_payload():
+    return {
+        "authorization_servers": ["https://studio-api-prod.suno.com/api/v2/external/oauth"],
+        "bearer_methods_supported": ["header"],
+        "resource": "https://api.suno.com/mcp",
+        "scopes_supported": [
+            "api:v0",
+            "credits:spend",
+            "download",
+            "library:read",
+            "library:search",
+            "library:write",
+            "offline_access",
+            "profile:read",
+        ],
+    }
+
+
+def make_oauth_as_payload():
+    return {
+        "issuer": "https://studio-api-prod.suno.com/api/v2/external/oauth",
+        "authorization_endpoint": "https://studio-api-prod.suno.com/api/v2/external/oauth/authorize/",
+        "token_endpoint": "https://studio-api-prod.suno.com/api/v2/external/oauth/token/",
+        "revocation_endpoint": "https://studio-api-prod.suno.com/api/v2/external/oauth/revoke_token/",
+        "registration_endpoint": "https://studio-api-prod.suno.com/api/v2/external/oauth/register/",
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
+        "scopes_supported": [
+            "api:v0",
+            "credits:spend",
+            "download",
+            "library:read",
+            "library:search",
+            "library:write",
+            "offline_access",
+            "profile:read",
+        ],
+    }
+
+
+def make_mcp_init_response(*, session_id="mcp-sess-001", protocol_version="2025-03-26"):
+    headers = {"Mcp-Session-Id": session_id} if session_id else {}
+    return make_http_response(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": protocol_version,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "suno-mcp", "version": "1.0.0"},
+            },
+        },
+        headers=headers,
+    )
+
+
+def make_mcp_sse_response(events, *, session_id=None, status=200):
+    chunks = [": keepalive\n\n"]
+    for ev in events:
+        if isinstance(ev, str):
+            chunks.append(ev)
+        else:
+            chunks.append(f"event: message\ndata: {json.dumps(ev)}\n\n")
+    headers = {"Content-Type": "text/event-stream"}
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
+    return make_http_response("".join(chunks), status=status, headers=headers)
 
 
 def make_billing_payload(*, has_studio=True, used=0, limit=60, additional=7):
@@ -175,6 +256,48 @@ class SunoMusicTests(unittest.TestCase):
         default_cookie_patch.start()
         self.addCleanup(default_cookie_patch.stop)
 
+        self.default_token_file = self.root / "config" / "suno-tokens.txt"
+        default_token_patch = patch.object(suno, "DEFAULT_TOKEN_FILE", self.default_token_file)
+        default_token_patch.start()
+        self.addCleanup(default_token_patch.stop)
+
+    def write_test_token_file(
+        self,
+        *,
+        path=None,
+        access_token=MCP_ACCESS_1,
+        refresh_token=MCP_REFRESH_1,
+        expires_at=None,
+        client_id="dcr-client-123",
+        client_secret=None,
+        scope="api:v0 offline_access profile:read",
+        mcp_url="https://api.suno.com/mcp",
+    ):
+        target = self.default_token_file if path is None else Path(path)
+        if expires_at is None:
+            expires_at = time.time() + 3600
+        record = {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "expires_at": expires_at,
+            "scope": scope,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "token_endpoint_auth_method": "none",
+            "issuer": "https://studio-api-prod.suno.com/api/v2/external/oauth",
+            "authorization_endpoint": "https://studio-api-prod.suno.com/api/v2/external/oauth/authorize/",
+            "token_endpoint": "https://studio-api-prod.suno.com/api/v2/external/oauth/token/",
+            "registration_endpoint": "https://studio-api-prod.suno.com/api/v2/external/oauth/register/",
+            "revocation_endpoint": "https://studio-api-prod.suno.com/api/v2/external/oauth/revoke_token/",
+            "mcp_url": mcp_url,
+            "resource": mcp_url,
+            "updated_at": "2026-12-25T10:00:00Z",
+        }
+        suno.write_token_file_atomic(target, record)
+        return target
+
     def invoke(
         self,
         *argv,
@@ -288,6 +411,12 @@ class SunoMusicTests(unittest.TestCase):
             ROTATED_CLIENT_1,
             ROTATED_CLIENT_2,
             EXCHANGED_JWT,
+            MCP_ACCESS_1,
+            MCP_ACCESS_2,
+            MCP_REFRESH_1,
+            MCP_REFRESH_2,
+            MCP_CLIENT_SECRET,
+            MCP_AUTH_CODE,
         ):
             self.assertNotIn(secret, self.stdout)
             self.assertNotIn(secret, self.stderr)
@@ -2014,6 +2143,736 @@ class SunoMusicTests(unittest.TestCase):
             self.assertEqual(json.loads(self.stdout)["action"], "trash")
             self.assertIn("Warning:", self.stderr)
             self.assertFalse(self.default_cookie_file.exists())
+
+    def test_oauth_discovery_rfc9728_rfc8414_and_fallback(self):
+        # 1. Standard RFC 9728 -> RFC 8414 path-insertion discovery
+        recorder = FakeConnectionRecorder(
+            [
+                make_http_response(make_oauth_prm_payload()),
+                make_http_response(make_oauth_as_payload()),
+            ]
+        )
+        with (
+            patch.object(http.client, "HTTPSConnection", side_effect=recorder.factory("https")),
+            patch.object(urllib.request, "getproxies", return_value={}),
+        ):
+            meta = suno.discover_oauth_metadata("https://api.suno.com/mcp")
+        self.assertEqual(len(recorder.calls), 2)
+        self.assertEqual(recorder.calls[0]["host"], "api.suno.com")
+        self.assertEqual(recorder.calls[0]["target"], "/.well-known/oauth-protected-resource/mcp")
+        self.assertEqual(recorder.calls[1]["host"], "studio-api-prod.suno.com")
+        self.assertEqual(
+            recorder.calls[1]["target"],
+            "/.well-known/oauth-authorization-server/api/v2/external/oauth",
+        )
+        self.assertEqual(
+            meta["registration_endpoint"],
+            "https://studio-api-prod.suno.com/api/v2/external/oauth/register/",
+        )
+        self.assertEqual(
+            meta["token_endpoint"],
+            "https://studio-api-prod.suno.com/api/v2/external/oauth/token/",
+        )
+        self.assertIn("offline_access", meta["scopes"])
+
+        # 2. Fallback when RFC 9728 fails and RFC 8414 insert returns 404 -> suffix succeeds
+        recorder2 = FakeConnectionRecorder(
+            [
+                make_http_response({"detail": "not found"}, status=404),
+                make_http_response({"detail": "not found"}, status=404),
+                make_http_response(make_oauth_as_payload()),
+            ]
+        )
+        with (
+            patch.object(http.client, "HTTPSConnection", side_effect=recorder2.factory("https")),
+            patch.object(urllib.request, "getproxies", return_value={}),
+        ):
+            meta2 = suno.discover_oauth_metadata("https://api.suno.com/mcp")
+        self.assertEqual(len(recorder2.calls), 3)
+        self.assertEqual(
+            recorder2.calls[2]["target"],
+            "/api/v2/external/oauth/.well-known/oauth-authorization-server",
+        )
+        self.assertEqual(meta2["issuer"], suno.DEFAULT_OAUTH_ISSUER)
+        self.assertIn("offline_access", meta2["scopes"])
+
+    def test_pkce_s256_generation(self):
+        verifier, challenge = suno.generate_pkce_pair()
+        self.assertGreaterEqual(len(verifier), 43)
+        self.assertLessEqual(len(verifier), 128)
+        expected = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        self.assertEqual(challenge, expected)
+        self.assertNotIn("=", challenge)
+
+    def test_mcp_login_manual_and_finish_atomic_0600_and_state_validation(self):
+        # Step 1: --mcp-login --manual --json
+        code1 = self.invoke(
+            "--mcp-login",
+            "--manual",
+            "--json",
+            outcomes=[
+                make_http_response(make_oauth_prm_payload()),
+                make_http_response(make_oauth_as_payload()),
+                make_http_response(
+                    {
+                        "client_id": "dcr-pub-client-1",
+                        "client_secret": MCP_CLIENT_SECRET,
+                        "token_endpoint_auth_method": "none",
+                    },
+                    status=201,
+                ),
+            ],
+        )
+        self.assertEqual(code1, 0)
+        self.assertEqual(len(self.calls), 3)
+        dcr_call = self.calls[2]
+        self.assertEqual(dcr_call["method"], "POST")
+        self.assertEqual(dcr_call["target"], "/api/v2/external/oauth/register/")
+        dcr_body = json.loads(dcr_call["body"])
+        self.assertEqual(dcr_body["token_endpoint_auth_method"], "none")
+        self.assertEqual(dcr_body["grant_types"], ["authorization_code", "refresh_token"])
+        self.assertTrue(dcr_body["redirect_uris"][0].startswith("http://127.0.0.1:"))
+
+        login_out = json.loads(self.stdout)
+        self.assertEqual(login_out["mode"], "manual")
+        self.assertEqual(login_out["status"], "pending")
+        auth_url = login_out["authorization_url"]
+        auth_params = parse_qs(urlsplit(auth_url).query)
+        self.assertEqual(auth_params["response_type"], ["code"])
+        self.assertEqual(auth_params["client_id"], ["dcr-pub-client-1"])
+        self.assertEqual(auth_params["code_challenge_method"], ["S256"])
+        self.assertIn("offline_access", auth_params["scope"][0].split())
+
+        pending_path = suno.oauth_pending_path(self.default_token_file)
+        self.assertTrue(pending_path.exists())
+        self.assertEqual(pending_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(pending_path.parent.stat().st_mode & 0o777, 0o700)
+        pending_data = json.loads(pending_path.read_text(encoding="utf-8"))
+        # Verifier must NOT appear in stdout/stderr
+        self.assertNotIn(pending_data["code_verifier"], self.stdout)
+        self.assertNotIn(pending_data["code_verifier"], self.stderr)
+        expected_challenge = (
+            base64.urlsafe_b64encode(
+                hashlib.sha256(pending_data["code_verifier"].encode("ascii")).digest()
+            )
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        self.assertEqual(auth_params["code_challenge"], [expected_challenge])
+
+        # State mismatch must fail and preserve pending file
+        bad_cb = f"{login_out['redirect_uri']}?code={MCP_AUTH_CODE}&state=wrong-state"
+        code_bad = self.invoke("--mcp-login-finish", bad_cb)
+        self.assertEqual(code_bad, 1)
+        self.assertIn("state mismatch", self.stderr)
+        self.assertTrue(pending_path.exists())
+        self.assertFalse(self.default_token_file.exists())
+
+        # OAuth error callback must report cleanly
+        err_cb = f"{login_out['redirect_uri']}?error=access_denied&error_description=User+cancelled&state={pending_data['state']}"
+        code_err = self.invoke("--mcp-login-finish", err_cb)
+        self.assertEqual(code_err, 1)
+        self.assertIn("access_denied", self.stderr)
+
+        # Step 2: --mcp-login-finish with matching state succeeds, writes 0600 token file, deletes pending
+        good_cb = f"{login_out['redirect_uri']}?code={MCP_AUTH_CODE}&state={pending_data['state']}"
+        code2 = self.invoke(
+            "--mcp-login-finish",
+            good_cb,
+            "--json",
+            outcomes=[
+                make_http_response(
+                    {
+                        "access_token": MCP_ACCESS_1,
+                        "refresh_token": MCP_REFRESH_1,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "scope": "api:v0 offline_access profile:read",
+                    }
+                )
+            ],
+        )
+        self.assertEqual(code2, 0)
+        self.assertEqual(len(self.calls), 1)
+        tok_call = self.calls[0]
+        self.assertEqual(tok_call["target"], "/api/v2/external/oauth/token/")
+        self.assertEqual(tok_call["headers"]["Content-Type"], "application/x-www-form-urlencoded")
+        form = parse_qs(tok_call["body"].decode("utf-8"))
+        self.assertEqual(form["grant_type"], ["authorization_code"])
+        self.assertEqual(form["code"], [MCP_AUTH_CODE])
+        self.assertEqual(form["code_verifier"], [pending_data["code_verifier"]])
+        self.assertEqual(form["client_id"], ["dcr-pub-client-1"])
+
+        self.assertTrue(self.default_token_file.exists())
+        self.assertEqual(self.default_token_file.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(pending_path.exists())
+        self.assertEqual(list(self.default_token_file.parent.glob("*.tmp")), [])
+        saved = json.loads(self.default_token_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["access_token"], MCP_ACCESS_1)
+        self.assertEqual(saved["refresh_token"], MCP_REFRESH_1)
+        self.assertEqual(saved["client_id"], "dcr-pub-client-1")
+
+        finish_out = json.loads(self.stdout)
+        self.assertEqual(finish_out["status"], "authenticated")
+        self.assertTrue(finish_out["has_refresh_token"])
+
+    def test_mcp_login_loopback_callback_server_end_to_end(self):
+        """Real local loopback HTTP callback (ignoring /favicon.ico) completes token exchange."""
+        real_http_conn = http.client.HTTPConnection
+        pending_path = suno.oauth_pending_path(self.default_token_file)
+
+        def _simulate_browser():
+            deadline = time.monotonic() + 5.0
+            while not pending_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            pending = json.loads(pending_path.read_text(encoding="utf-8"))
+            parsed = urlsplit(pending["redirect_uri"])
+            # First hit /favicon.ico (must be ignored with 404)
+            conn1 = real_http_conn("127.0.0.1", parsed.port, timeout=3.0)
+            try:
+                conn1.request("GET", "/favicon.ico")
+                resp1 = conn1.getresponse()
+                resp1.read()
+                self.assertEqual(resp1.status, 404)
+            finally:
+                conn1.close()
+            # Then hit /callback with code + state
+            conn2 = real_http_conn("127.0.0.1", parsed.port, timeout=3.0)
+            try:
+                conn2.request(
+                    "GET", f"/callback?code={MCP_AUTH_CODE}&state={pending['state']}"
+                )
+                resp2 = conn2.getresponse()
+                body = resp2.read().decode("utf-8")
+                self.assertEqual(resp2.status, 200)
+                self.assertIn("authorization received", body)
+            finally:
+                conn2.close()
+
+        browser_thread = threading.Thread(target=_simulate_browser, daemon=True)
+        browser_thread.start()
+        code = self.invoke(
+            "--mcp-login",
+            "--no-browser",
+            "--login-timeout",
+            "10",
+            "--json",
+            outcomes=[
+                make_http_response(make_oauth_prm_payload()),
+                make_http_response(make_oauth_as_payload()),
+                make_http_response({"client_id": "dcr-loopback-1", "token_endpoint_auth_method": "none"}),
+                make_http_response(
+                    {
+                        "access_token": MCP_ACCESS_1,
+                        "refresh_token": MCP_REFRESH_1,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    }
+                ),
+            ],
+        )
+        browser_thread.join(timeout=5.0)
+        self.assertEqual(code, 0)
+        self.assertTrue(self.default_token_file.exists())
+        self.assertEqual(self.default_token_file.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(pending_path.exists())
+        result = json.loads(self.stdout)
+        self.assertEqual(result["status"], "authenticated")
+        # In --json mode, prompt URL goes to stderr so stdout stays pure JSON
+        self.assertIn("authorize", self.stderr)
+
+    def test_mcp_flock_concurrent_refresh_double_check_prevents_duplicate_refresh(self):
+        """Two threads concurrently refresh an expiring token; flock + re-read causes only ONE HTTP refresh."""
+        token_file = self.write_test_token_file(
+            access_token=MCP_ACCESS_1,
+            refresh_token=MCP_REFRESH_1,
+            expires_at=time.time() + 10,  # within 60s skew -> needs refresh
+        )
+        entered_refresh = threading.Event()
+        release_refresh = threading.Event()
+        refresh_calls = []
+
+        def _fake_token_request(token_endpoint, form_fields, **kwargs):
+            refresh_calls.append(dict(form_fields))
+            entered_refresh.set()
+            release_refresh.wait(timeout=5.0)
+            return {
+                "access_token": MCP_ACCESS_2,
+                "refresh_token": MCP_REFRESH_2,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }
+
+        results = [None, None]
+        errors = []
+
+        def _worker(idx):
+            try:
+                results[idx] = suno.ensure_valid_mcp_token(token_file)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        with patch.object(suno, "oauth_token_request", side_effect=_fake_token_request):
+            t1 = threading.Thread(target=_worker, args=(0,))
+            t1.start()
+            self.assertTrue(entered_refresh.wait(timeout=5.0))
+            # Start second worker while t1 holds the exclusive flock
+            t2 = threading.Thread(target=_worker, args=(1,))
+            t2.start()
+            time.sleep(0.05)
+            release_refresh.set()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(refresh_calls), 1)
+        self.assertEqual(results[0]["access_token"], MCP_ACCESS_2)
+        self.assertEqual(results[1]["access_token"], MCP_ACCESS_2)
+        self.assertEqual(results[1]["refresh_token"], MCP_REFRESH_2)
+
+        # Also test 401-triggered double-check: if disk already has MCP_ACCESS_2 != failed MCP_ACCESS_1,
+        # force_refresh reuses disk token without hitting token_endpoint!
+        with patch.object(
+            suno,
+            "oauth_token_request",
+            side_effect=AssertionError("must not refresh when another bot already rotated token"),
+        ):
+            reused = suno.ensure_valid_mcp_token(
+                token_file,
+                force_refresh=True,
+                failed_access_token=MCP_ACCESS_1,
+            )
+        self.assertEqual(reused["access_token"], MCP_ACCESS_2)
+
+    def test_mcp_auto_refresh_on_expiring_token_and_401_single_retry(self):
+        # 1. Expiring token (<60s remaining) auto-refreshes before initialize
+        self.write_test_token_file(
+            access_token=MCP_ACCESS_1,
+            refresh_token=MCP_REFRESH_1,
+            expires_at=time.time() + 15,
+        )
+        code1 = self.invoke(
+            "--mcp-call",
+            "account-usage",
+            "--json",
+            outcomes=[
+                # Refresh call
+                make_http_response(
+                    {
+                        "access_token": MCP_ACCESS_2,
+                        "refresh_token": MCP_REFRESH_2,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    }
+                ),
+                # MCP initialize + initialized + tools/call
+                make_mcp_init_response(session_id="sess-exp-1"),
+                make_http_response("", status=202),
+                make_http_response(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {
+                            "content": [{"type": "text", "text": "{\"credits_remaining\": 500}"}],
+                            "isError": False,
+                        },
+                    }
+                ),
+            ],
+        )
+        self.assertEqual(code1, 0)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self.calls[0]["target"], "/api/v2/external/oauth/token/")
+        self.assertEqual(self.calls[1]["headers"]["Authorization"], f"Bearer {MCP_ACCESS_2}")
+        self.assertEqual(self.calls[2]["headers"]["Mcp-Session-Id"], "sess-exp-1")
+        self.assertEqual(self.calls[3]["headers"]["Mcp-Session-Id"], "sess-exp-1")
+        disk = json.loads(self.default_token_file.read_text(encoding="utf-8"))
+        self.assertEqual(disk["access_token"], MCP_ACCESS_2)
+        self.assertEqual(disk["refresh_token"], MCP_REFRESH_2)
+        self.assertEqual(self.default_token_file.stat().st_mode & 0o777, 0o600)
+
+        # 2. Valid-looking token gets HTTP 401 -> refreshes under flock -> retries ONCE -> succeeds
+        self.write_test_token_file(
+            access_token=MCP_ACCESS_1,
+            refresh_token=MCP_REFRESH_1,
+            expires_at=time.time() + 3600,
+        )
+        code2 = self.invoke(
+            "--mcp-call",
+            "account-usage",
+            "--json",
+            outcomes=[
+                make_http_response({"error": f"invalid_token {MCP_ACCESS_1}"}, status=401),
+                make_http_response(
+                    {
+                        "access_token": MCP_ACCESS_2,
+                        "refresh_token": MCP_REFRESH_2,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    }
+                ),
+                make_mcp_init_response(session_id="sess-401-ok"),
+                make_http_response("", status=202),
+                make_http_response(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {"content": [{"type": "text", "text": "ok"}], "isError": False},
+                    }
+                ),
+            ],
+        )
+        self.assertEqual(code2, 0)
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(self.calls[0]["headers"]["Authorization"], f"Bearer {MCP_ACCESS_1}")
+        self.assertEqual(self.calls[1]["target"], "/api/v2/external/oauth/token/")
+        self.assertEqual(self.calls[2]["headers"]["Authorization"], f"Bearer {MCP_ACCESS_2}")
+
+        # 3. Repeated HTTP 401 after refresh stops after single retry (no infinite loop)
+        self.write_test_token_file(
+            access_token=MCP_ACCESS_1,
+            refresh_token=MCP_REFRESH_1,
+            expires_at=time.time() + 3600,
+        )
+        code3 = self.invoke(
+            "--mcp-call",
+            "account-usage",
+            outcomes=[
+                make_http_response({"error": "expired"}, status=401),
+                make_http_response(
+                    {"access_token": MCP_ACCESS_2, "refresh_token": MCP_REFRESH_2, "expires_in": 3600}
+                ),
+                make_http_response({"error": f"still unauthorized {MCP_ACCESS_2}"}, status=401),
+            ],
+        )
+        self.assertEqual(code3, 1)
+        self.assertEqual(len(self.calls), 3)
+        self.assertIn("--mcp-login", self.stderr)
+
+    def test_mcp_streamable_http_sse_and_tools_list_pagination(self):
+        self.write_test_token_file()
+        tool_1 = {
+            "name": "account-usage",
+            "description": "Check Suno account balances and plan features. Includes credits and download limits.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        }
+        tool_2 = {
+            "name": "audio-create",
+            "description": "Generate two new songs from lyrics and style prompt.\nDetailed paragraph here.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"title": {"type": "string"}, "style": {"type": "string"}},
+                "required": ["style"],
+            },
+        }
+        # Test SSE response on initialize + paginated tools/list (JSON page 1 + SSE page 2)
+        sse_init = make_mcp_sse_response(
+            [
+                {"jsonrpc": "2.0", "method": "notifications/message", "params": {"data": "hello"}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}},
+                },
+            ],
+            session_id="sse-session-42",
+        )
+        sse_page2 = make_mcp_sse_response(
+            [
+                # Multi-line data event
+                'event: message\ndata: {"jsonrpc":"2.0",\ndata: "id":3,"result":{"tools":['
+                + json.dumps(tool_2)
+                + "]}}\n\n"
+            ]
+        )
+
+        # 1. Compact catalog mode (text)
+        code_cat = self.invoke(
+            "--mcp-tools",
+            outcomes=[
+                sse_init,
+                make_http_response("", status=202),
+                make_http_response(
+                    {"jsonrpc": "2.0", "id": 2, "result": {"tools": [tool_1], "nextCursor": "cur-2"}}
+                ),
+                sse_page2,
+            ],
+        )
+        self.assertEqual(code_cat, 0)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self.calls[0]["headers"]["Accept"], "application/json, text/event-stream")
+        self.assertEqual(self.calls[1]["headers"]["Mcp-Session-Id"], "sse-session-42")
+        self.assertEqual(self.calls[1]["headers"]["MCP-Protocol-Version"], "2025-06-18")
+        self.assertEqual(json.loads(self.calls[3]["body"])["params"], {"cursor": "cur-2"})
+        lines = [line for line in self.stdout.strip().splitlines() if line]
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("account-usage: "))
+        self.assertTrue(lines[1].startswith("audio-create: "))
+        self.assertNotIn("inputSchema", self.stdout)
+        self.assertNotIn("additionalProperties", self.stdout)
+
+        # 2. Compact catalog mode (--json returns compact array without inputSchema)
+        code_cat_json = self.invoke(
+            "--mcp-tools",
+            "--json",
+            outcomes=[
+                make_mcp_init_response(),
+                make_http_response("", status=202),
+                make_http_response({"jsonrpc": "2.0", "id": 2, "result": {"tools": [tool_1, tool_2]}}),
+            ],
+        )
+        self.assertEqual(code_cat_json, 0)
+        cat_arr = json.loads(self.stdout)
+        self.assertIsInstance(cat_arr, list)
+        self.assertEqual([t["name"] for t in cat_arr], ["account-usage", "audio-create"])
+        self.assertNotIn("inputSchema", cat_arr[0])
+
+        # 3. Targeted schema mode (--mcp-tools audio-create --json)
+        code_detail = self.invoke(
+            "--mcp-tools",
+            "audio-create",
+            "--json",
+            outcomes=[
+                make_mcp_init_response(),
+                make_http_response("", status=202),
+                make_http_response({"jsonrpc": "2.0", "id": 2, "result": {"tools": [tool_1, tool_2]}}),
+            ],
+        )
+        self.assertEqual(code_detail, 0)
+        detail_arr = json.loads(self.stdout)
+        self.assertEqual(len(detail_arr), 1)
+        self.assertEqual(detail_arr[0]["name"], "audio-create")
+        self.assertEqual(detail_arr[0]["inputSchema"]["required"], ["style"])
+        self.assertIn("Detailed paragraph here.", detail_arr[0]["description"])
+
+        # 4. Unknown tool name fails with clear error
+        code_unknown = self.invoke(
+            "--mcp-tools",
+            "nonexistent-tool",
+            outcomes=[
+                make_mcp_init_response(),
+                make_http_response("", status=202),
+                make_http_response({"jsonrpc": "2.0", "id": 2, "result": {"tools": [tool_1]}}),
+            ],
+        )
+        self.assertEqual(code_unknown, 1)
+        self.assertIn("Unknown MCP tool", self.stderr)
+
+    def test_mcp_call_args_json_args_file_errors_and_is_error(self):
+        self.write_test_token_file()
+
+        # 1. --args-json
+        code1 = self.invoke(
+            "--mcp-call",
+            "audio-wait",
+            "--args-json",
+            '{"ids": ["c1", "c2"], "until": "complete"}',
+            "--json",
+            outcomes=[
+                make_mcp_init_response(session_id="sess-call-1"),
+                make_http_response("", status=202),
+                make_mcp_sse_response(
+                    [
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "result": {
+                                "content": [{"type": "text", "text": '{"status":"complete"}'}],
+                                "isError": False,
+                            },
+                        }
+                    ]
+                ),
+            ],
+        )
+        self.assertEqual(code1, 0)
+        call_payload = json.loads(self.calls[2]["body"])
+        self.assertEqual(call_payload["method"], "tools/call")
+        self.assertEqual(call_payload["params"]["name"], "audio-wait")
+        self.assertEqual(
+            call_payload["params"]["arguments"],
+            {"ids": ["c1", "c2"], "until": "complete"},
+        )
+        out1 = json.loads(self.stdout)
+        self.assertEqual(out1["tool"], "audio-wait")
+        self.assertFalse(out1["isError"])
+
+        # 2. --args-file (text mode pretty-prints JSON text content)
+        args_file = self.root / "create-args.json"
+        args_file.write_text(json.dumps({"title": "Night Train", "instrumental": True}), encoding="utf-8")
+        code2 = self.invoke(
+            "--mcp-call",
+            "audio-create",
+            "--args-file",
+            str(args_file),
+            outcomes=[
+                make_mcp_init_response(),
+                make_http_response("", status=202),
+                make_http_response(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {
+                            "content": [{"type": "text", "text": '{"clip_ids":["a","b"]}'}],
+                            "isError": False,
+                        },
+                    }
+                ),
+            ],
+        )
+        self.assertEqual(code2, 0)
+        self.assertEqual(
+            json.loads(self.calls[2]["body"])["params"]["arguments"],
+            {"title": "Night Train", "instrumental": True},
+        )
+        self.assertEqual(json.loads(self.stdout), {"clip_ids": ["a", "b"]})
+
+        # 3. isError=True exits 1 and emits JSON when --json is set
+        code3 = self.invoke(
+            "--mcp-call",
+            "audio-create",
+            "--args-json",
+            '{"style":"pop"}',
+            "--json",
+            outcomes=[
+                make_mcp_init_response(),
+                make_http_response("", status=202),
+                make_http_response(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {
+                            "content": [{"type": "text", "text": f"bad field (leak {MCP_ACCESS_1})"}],
+                            "isError": True,
+                        },
+                    }
+                ),
+            ],
+        )
+        self.assertEqual(code3, 1)
+        err_report = json.loads(self.stdout)
+        self.assertTrue(err_report["isError"])
+        self.assertIn("***", err_report["content"][0]["text"])
+        self.assertIn("bad field", self.stderr)
+
+        # 4. JSON-RPC error exits 1
+        code4 = self.invoke(
+            "--mcp-call",
+            "audio-create",
+            outcomes=[
+                make_mcp_init_response(),
+                make_http_response("", status=202),
+                make_http_response(
+                    {"jsonrpc": "2.0", "id": 2, "error": {"code": -32602, "message": "Invalid params"}}
+                ),
+            ],
+        )
+        self.assertEqual(code4, 1)
+        self.assertIn("-32602", self.stderr)
+
+        # 5. Argument validation errors exit 2
+        self.assertEqual(self.invoke("--mcp-call", "audio-create", "--args-json", "not-json"), 2)
+        self.assertEqual(self.invoke("--mcp-call", "audio-create", "--args-json", "[1, 2]"), 2)
+        self.assertEqual(
+            self.invoke(
+                "--mcp-call",
+                "audio-create",
+                "--args-json",
+                "{}",
+                "--args-file",
+                str(args_file),
+            ),
+            2,
+        )
+        self.assertEqual(self.invoke("--mcp-call", "account-usage", "--token", TEST_TOKEN), 2)
+        self.assertEqual(self.invoke("--trash", "clip-1", "--token-file", str(self.default_token_file)), 2)
+
+    def test_mcp_status_logout_and_dry_run_no_secret_leakage(self):
+        # 1. Status when missing -> exit 1, authenticated=False
+        code_missing = self.invoke("--mcp-status", "--json")
+        self.assertEqual(code_missing, 1)
+        st_missing = json.loads(self.stdout)
+        self.assertFalse(st_missing["exists"])
+        self.assertFalse(st_missing["authenticated"])
+
+        # 2. Status when valid (with custom --token-file) -> exit 0, read-only, no secrets
+        custom_tok = self.root / "custom" / "tok.txt"
+        self.write_test_token_file(
+            path=custom_tok,
+            access_token=MCP_ACCESS_1,
+            refresh_token=MCP_REFRESH_1,
+            client_secret=MCP_CLIENT_SECRET,
+        )
+        before_ino = custom_tok.stat().st_ino
+        code_ok = self.invoke("--mcp-status", "--token-file", str(custom_tok), "--json")
+        self.assertEqual(code_ok, 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(custom_tok.stat().st_ino, before_ino)
+        st_ok = json.loads(self.stdout)
+        self.assertTrue(st_ok["authenticated"])
+        self.assertEqual(st_ok["mode"], "0600")
+        self.assertTrue(st_ok["has_refresh_token"])
+        self.assertEqual(st_ok["mcp_url"], "https://api.suno.com/mcp")
+        self.assertIn("offline_access", st_ok["scopes"])
+
+        # 3. Status when expired WITH refresh_token -> still authenticated (auto-refreshable)
+        self.write_test_token_file(
+            path=custom_tok,
+            expires_at=time.time() - 60,
+            refresh_token=MCP_REFRESH_1,
+        )
+        code_exp_ref = self.invoke("--mcp-status", "--token-file", str(custom_tok), "--json")
+        self.assertEqual(code_exp_ref, 0)
+        self.assertTrue(json.loads(self.stdout)["access_token_expired"])
+
+        # 4. Status when expired WITHOUT refresh_token -> exit 1
+        self.write_test_token_file(
+            path=custom_tok,
+            expires_at=time.time() - 60,
+            refresh_token=None,
+        )
+        code_exp_noref = self.invoke("--mcp-status", "--token-file", str(custom_tok), "--json")
+        self.assertEqual(code_exp_noref, 1)
+        self.assertFalse(json.loads(self.stdout)["authenticated"])
+
+        # 5. Dry run for --mcp-tools and --mcp-call never touches network or token file
+        code_dry1 = self.invoke("--mcp-tools", "account-usage", "--dry-run", "--json")
+        self.assertEqual(code_dry1, 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(json.loads(self.stdout)["method"], "tools/list")
+
+        code_dry2 = self.invoke(
+            "--mcp-call", "account-usage", "--args-json", '{"a": 1}', "--dry-run", "--json"
+        )
+        self.assertEqual(code_dry2, 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(json.loads(self.stdout)["arguments"], {"a": 1})
+
+        # 6. --mcp-logout --revoke revokes token and removes local token + pending files
+        self.write_test_token_file(path=custom_tok, refresh_token=MCP_REFRESH_1)
+        pending = suno.oauth_pending_path(custom_tok)
+        suno.write_secret_file_atomic(pending, json.dumps({"state": "s"}))
+        code_logout = self.invoke(
+            "--mcp-logout",
+            "--revoke",
+            "--token-file",
+            str(custom_tok),
+            "--json",
+            outcomes=[make_http_response({}, status=200)],
+        )
+        self.assertEqual(code_logout, 0)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0]["target"], "/api/v2/external/oauth/revoke_token/")
+        self.assertFalse(custom_tok.exists())
+        self.assertFalse(pending.exists())
+        out_logout = json.loads(self.stdout)
+        self.assertTrue(out_logout["revoked"])
+        self.assertTrue(out_logout["removed_token_file"])
+        self.assertTrue(out_logout["removed_pending_file"])
 
 
 if __name__ == "__main__":

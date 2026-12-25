@@ -4,13 +4,13 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 
-A unified, lightweight Agent Skill (`suno-music`) for end-to-end Suno AI music creation and clip management—compatible with **Antigravity / Gemini**, **Codex**, and **Claude Code**.
+A unified, lightweight Agent Skill (`suno-music`) for end-to-end Suno AI music creation and clip management—compatible with **Orca Bots**, **Antigravity / Gemini**, **Codex**, and **Claude Code** with **zero per-client MCP configuration**.
 
 It brings three capabilities together into a single progressive-disclosure skill without heavy local MCP servers, album databases, or `.env` credential files:
 
 1. **Suno Craft Knowledge & 387-Genre Library** ([references/suno/](references/suno/README.md), [references/workflows/](references/workflows/songwriting-and-review.md), [references/genres/](references/genres/INDEX.md)): Suno v6.1/v6 prompting best practices, model catalog, creative sliders, structure/voice/instrumental tags, pronunciation & homograph QC, artist blocklist, 100 expert tips, and 387 detailed genre guides.
-2. **Official Remote Suno MCP Workflow** (`https://api.suno.com/mcp`, `mcp__suno__*`): Direct orchestration guidelines for credit checks, song/cover/spoken-word/MIDI generation, free `audio-listen` take checks, targeted edits, extensions, sound effects, stem splitting, saved Voices, Visuals (cover art, lyric video, music video), and workspace management—with manual `suno.com` fallback when disconnected.
-3. **Audio Download & Clip Lifecycle CLI** ([scripts/suno-music.py](scripts/suno-music.py)): Unified audio downloading (`--download` with `--format mp3|m4a|wav`, defaulting to `mp3` on the zero-quota Studio route, blocking silent counted non-Studio fallbacks unless `--force`, reporting `route` / `quota_consumed` / `downloaded_ids`, and verifying file integrity) plus clip trash (`--trash`), restore (`--restore`), and 20-clip batched permanent delete (`--delete`) using Python 3.9+ stdlib only and short-lived browser-session credentials (`--token` or `--cookie` / `--cookie-file`).
+2. **Built-in Suno MCP Client + Shared OAuth 2.1 File (`~/.config/suno-tokens.txt`)**: [scripts/suno-music.py](scripts/suno-music.py) speaks standard MCP Streamable HTTP directly to Suno's official remote endpoint (`https://api.suno.com/mcp`) with RFC 9728 / RFC 8414 discovery, PKCE + DCR login (`--mcp-login` / `--mcp-login-finish`), concurrent-safe `flock` token auto-refresh, compact tool discovery (`--mcp-tools`), targeted schema lookup (`--mcp-tools <name>`), and generic tool execution (`--mcp-call`)—so every Bot and CLI agent shares one login without configuring client MCP.
+3. **Audio Download & Clip Lifecycle CLI** ([scripts/suno-music.py](scripts/suno-music.py)): Unified audio downloading (`--download` with `--format mp3|m4a|wav`, defaulting to `mp3` on the zero-quota Studio route, blocking silent counted non-Studio fallbacks unless `--force`, reporting `route` / `quota_consumed` / `downloaded_ids`, and verifying file integrity) plus clip trash (`--trash`), restore (`--restore`), and 20-clip batched permanent delete (`--delete`) using Python 3.9+ stdlib only and `~/.config/suno-cookie.txt` / browser-session credentials (`--token` or `--cookie` / `--cookie-file`).
 
 ---
 
@@ -18,8 +18,8 @@ It brings three capabilities together into a single progressive-disclosure skill
 
 When you ask the agent to generate music without specifying a different workflow, `suno-music` executes a 3-step closed loop by default:
 
-1. **Generate** — Draft/QC lyrics & style prompt, confirm song-credit cost, and generate via official remote Suno MCP (`audio-create` → `audio-wait`).
-2. **Download MP3 Locally (Zero Download Quota)** — Extract your active `suno.com` browser session token/cookie and run `scripts/suno-music.py --download <clip_ids...> --out ./downloads --json` (default `--format mp3`, Studio route `GET /api/studio/clip/{id}/download?format=mp3`, `quota_consumed: false`). If your account lacks `studio` access, the CLI **blocks by default** so the agent stops and asks before consuming monthly download quota with `--force`.
+1. **Generate** — Draft/QC lyrics & style prompt, confirm song-credit cost (`--mcp-call account-usage`), and generate via official remote Suno MCP (`--mcp-call audio-create` → `--mcp-call audio-wait`) using shared `~/.config/suno-tokens.txt`.
+2. **Download MP3 Locally (Zero Download Quota)** — Run `scripts/suno-music.py --download <clip_ids...> --out ./downloads --json` (auto-reads `~/.config/suno-cookie.txt`, default `--format mp3`, Studio route `GET /api/studio/clip/{id}/download?format=mp3`, `quota_consumed: false`). If your account lacks `studio` access, the CLI **blocks by default** so the agent stops and asks before consuming monthly download quota with `--force`.
 3. **Permanently Delete Cloud Copies** — Only after local `.mp3` files pass integrity verification (`downloaded_ids`), permanently delete those newly generated cloud clips via `scripts/suno-music.py --delete <verified_ids...>` (unless you asked to keep cloud copies, use Trash, or download WAV/M4A). Clips that fail download or verification are **never** deleted, and pre-existing library clips are **never** trashed or deleted without explicit instruction.
 
 ---
@@ -37,45 +37,40 @@ When you ask the agent to generate music without specifying a different workflow
 │   │   ├── suno-prompting.md         # Style Box, models, sliders, exclusions, troubleshooting
 │   │   └── suno-mcp-workflow.md      # Official remote Suno MCP operations & CLI boundary
 │   └── genres/                       # INDEX.md + 387 genres (512 markdown docs)
-├── scripts/suno-music.py             # Stdlib CLI for --download, --trash, --restore, --delete
+├── scripts/suno-music.py             # Stdlib CLI: built-in MCP client + --download/--trash/--restore/--delete
 └── tests/test_suno_music.py          # Fully offline unit tests (zero live requests)
 ```
 
 ---
 
-## Connecting the Official Remote Suno MCP Server
+## Connecting to Official Remote Suno MCP (Zero Per-Client Setup)
 
-This repository intentionally does **not** ship a `.mcp.json` or local MCP server. Connect Suno's official remote HTTP MCP endpoint (`https://api.suno.com/mcp`) directly in your client and complete OAuth sign-in:
+This repository intentionally does **not** ship a `.mcp.json` or local MCP daemon. Instead, [scripts/suno-music.py](scripts/suno-music.py) includes a zero-dependency MCP Streamable HTTP client (`https://api.suno.com/mcp`) backed by a single shared OAuth 2.1 token file at **`~/.config/suno-tokens.txt`** (`0600`)—so **every Orca Bot, Codex, Claude Code, and Antigravity/Gemini session works out of the box** once you sign in once:
 
-### Antigravity / Gemini
-1. Open your client's MCP server configuration and add a remote HTTP MCP server named `suno` pointing to `https://api.suno.com/mcp`:
-   ```json
-   {
-     "mcpServers": {
-       "suno": {
-         "url": "https://api.suno.com/mcp"
-       }
-     }
-   }
-   ```
-2. Trigger OAuth sign-in when prompted and authorize your Suno account.
-3. Start a new session so the live `mcp__suno__*` tools are loaded.
-
-### Codex
 ```bash
-codex mcp add suno --url https://api.suno.com/mcp
-codex mcp login suno
-codex mcp list
+# 1. One-time OAuth 2.1 + PKCE login (writes ~/.config/suno-tokens.txt with 0600 permissions)
+python3 scripts/suno-music.py --mcp-login
+
+# Or two-step headless / remote-browser login:
+python3 scripts/suno-music.py --mcp-login --manual
+python3 scripts/suno-music.py --mcp-login-finish '<redirected_callback_url>'
+
+# 2. Verify auth status (read-only; never prints raw tokens)
+python3 scripts/suno-music.py --mcp-status
+
+# 3. Call Suno MCP tools directly (auto-refreshes expiring/401 tokens safely under flock)
+python3 scripts/suno-music.py --mcp-call account-usage --json
+python3 scripts/suno-music.py --mcp-call audio-create --args-file /tmp/song.json --json
+
+# 4. On-demand live discovery (saves tokens vs. dumping full schemas every turn)
+python3 scripts/suno-music.py --mcp-tools                  # compact 1-line-per-tool catalog
+python3 scripts/suno-music.py --mcp-tools audio-create     # full live description + inputSchema
+
+# 5. Sign out (removes local token file; add --revoke to revoke remotely first)
+python3 scripts/suno-music.py --mcp-logout
 ```
 
-### Claude Code
-```bash
-claude mcp add --transport http suno https://api.suno.com/mcp
-# Optional: add --scope user to make Suno available in every project
-```
-Then run `/mcp` inside a Claude Code session and sign in to your Suno account.
-
-For other MCP clients, see Suno's [official connection guide](https://help.suno.com/en/articles/14551425). Full parameter mappings and measured credit costs live in [references/suno/mcp-api-mapping.md](references/suno/mcp-api-mapping.md).
+Full parameter mappings, measured credit costs, and optional native client MCP setup notes live in [references/suno/mcp-api-mapping.md](references/suno/mcp-api-mapping.md).
 
 ---
 
@@ -159,6 +154,16 @@ python3 scripts/suno-music.py --delete <clip_id_1> <clip_id_2> --dry-run --json
 
 | Option | Usage |
 | --- | --- |
+| `--mcp-login` | Authenticate with official Suno MCP (`OAuth 2.1 + PKCE + DCR`) and save `~/.config/suno-tokens.txt` (`0600`) |
+| `--mcp-login-finish CALLBACK_URL` | Complete a pending `--mcp-login` flow using the browser redirect URL |
+| `--mcp-status` | Read-only check of `~/.config/suno-tokens.txt` (expiry, scopes, MCP URL; never prints secrets) |
+| `--mcp-logout` | Remove local `~/.config/suno-tokens.txt` and pending OAuth state (add `--revoke` for remote revocation) |
+| `--mcp-tools [TOOL_NAME ...]` | Print compact 1-line tool catalog, or full live `description` + `inputSchema` for named tool(s) |
+| `--mcp-call TOOL_NAME` | Call a Suno MCP tool by name (with optional `--args-json` or `--args-file`) |
+| `--token-file PATH` | Override MCP OAuth token file path (default: `~/.config/suno-tokens.txt`) |
+| `--mcp-url URL` | Override Suno MCP endpoint URL (default: `https://api.suno.com/mcp`) |
+| `--manual` / `--no-browser` / `--port` / `--login-timeout` | Control `--mcp-login` two-step headless mode, browser launch, loopback port, and wait timeout |
+| `--args-json JSON` / `--args-file PATH` | JSON object arguments for `--mcp-call` (mutually exclusive; default `{}`) |
 | `--download CLIP_ID [CLIP_ID ...]` | Download one or more clips (default format: `mp3`; supports `mp3`, `m4a`, `wav`) |
 | `--trash CLIP_ID [CLIP_ID ...]` | Move one or more clips to trash (`POST /api/gen/trash`, `trash: true`) |
 | `--restore CLIP_ID [CLIP_ID ...]` | Restore one or more clips from trash (`POST /api/gen/trash`, `trash: false`) |

@@ -1,6 +1,6 @@
 # Suno MCP: Setup, Costs, and API Mapping
 
-Suno runs an official remote MCP server at `https://api.suno.com/mcp`, available on every Suno plan. Songs use your plan's song credits; Visuals require a paid plan and Visuals credits. When connected, your AI client can generate, inspect, edit, extend, check, split stems, create visuals, and organize tracks directly. When it is not connected (or for features the server does not expose), fall back to `suno.com` — and for downloading audio files (`mp3` default, `m4a`, lossless `wav`) as well as moving clips to trash, restoring, or permanently deleting clips (which the official MCP server does not provide), use [suno-music.py](../../scripts/suno-music.py).
+Suno runs an official remote MCP server at `https://api.suno.com/mcp`, available on every Suno plan. Songs use your plan's song credits; Visuals require a paid plan and Visuals credits. By default, all Orca Bots, Codex, Claude Code, and Antigravity/Gemini agents invoke this server directly through the built-in MCP client in [suno-music.py](../../scripts/suno-music.py) (`--mcp-call`, `--mcp-tools`, `--mcp-login`) sharing a single OAuth 2.1 token file at `~/.config/suno-tokens.txt` — no per-client MCP configuration required. For downloading audio files (`mp3` default, `m4a`, lossless `wav`) as well as moving clips to trash, restoring, or permanently deleting clips (which the official MCP server does not provide), use the same [suno-music.py](../../scripts/suno-music.py) script (`--download`, `--trash`, `--restore`, `--delete`). When unauthenticated (or for features the server does not expose), fall back to `suno.com`.
 
 > **Related workflows**: [suno-mcp-workflow.md](../workflows/suno-mcp-workflow.md), [suno-prompting.md](../workflows/suno-prompting.md)
 > **Related docs**: [models.md](models.md), [creative-sliders.md](creative-sliders.md), [tips-and-tricks.md](tips-and-tricks.md), [workspace-management.md](workspace-management.md)
@@ -11,23 +11,36 @@ Everything marked *measured* was tested on a Premier account. Suno still adds to
 
 ## Setup
 
-This repository does **not** ship a `.mcp.json` or local MCP server; configure Suno's official remote HTTP MCP server directly in your client and complete OAuth sign-in:
+### Recommended Default: Built-in CLI MCP Client + Shared `~/.config/suno-tokens.txt`
 
-- **Claude Code**:
-  ```bash
-  claude mcp add --transport http suno https://api.suno.com/mcp
-  ```
-  Add `--scope user` to enable it across all projects. Then run `/mcp` inside a session and sign in to your Suno account.
-- **Codex**:
-  ```bash
-  codex mcp add suno --url https://api.suno.com/mcp
-  ```
-  Run `codex mcp login suno` (or complete OAuth sign-in in your Codex MCP settings) and verify with `codex mcp list`.
-- **Antigravity / Gemini**:
-  Add a remote HTTP MCP server named `suno` pointing to `https://api.suno.com/mcp` in your MCP settings and complete the Suno OAuth sign-in flow when prompted.
+This repository intentionally does **not** ship `.mcp.json` or require configuring per-client MCP servers. Every Orca Bot, Codex, Claude Code, and Antigravity/Gemini agent shares a single OAuth 2.1 login stored at `~/.config/suno-tokens.txt` (`0600`, concurrent-safe `flock` auto-refresh, Python 3.9+ stdlib only):
+
+```bash
+# 1. Check whether shared OAuth tokens are already ready (read-only)
+python3 scripts/suno-music.py --mcp-status
+
+# 2. One-time OAuth 2.1 + PKCE login (local desktop browser)
+python3 scripts/suno-music.py --mcp-login
+# Or headless / remote device two-step login:
+python3 scripts/suno-music.py --mcp-login --manual
+python3 scripts/suno-music.py --mcp-login-finish '<redirected_callback_url>'
+
+# 3. Call tools directly (auto-refreshes expiring/401 tokens under flock)
+python3 scripts/suno-music.py --mcp-call account-usage --json
+python3 scripts/suno-music.py --mcp-call audio-create --args-file /tmp/song.json --json
+
+# 4. Inspect live tools / schemas only on demand (saves tokens)
+python3 scripts/suno-music.py --mcp-tools                  # compact 1-line-per-tool catalog
+python3 scripts/suno-music.py --mcp-tools audio-create     # full live description + inputSchema
+```
+
+### Optional Alternative: Native Client MCP Configuration
+
+If you prefer connecting `https://api.suno.com/mcp` natively inside an individual client (exposing `mcp__suno__*` tools directly in that client):
+- **Claude Code**: `claude mcp add --transport http suno https://api.suno.com/mcp` (optional `--scope user`), then run `/mcp` to sign in.
+- **Codex**: `codex mcp add suno --url https://api.suno.com/mcp`, then `codex mcp login suno`.
+- **Antigravity / Gemini**: Add remote HTTP MCP server `suno` → `https://api.suno.com/mcp` in MCP settings and sign in.
 - **Other clients**: See Suno's [connection guide](https://help.suno.com/en/articles/14551425).
-
-Naming the server `suno` exposes tools under the `mcp__suno__*` prefix in most clients, though users may choose another server alias.
 
 ---
 
@@ -35,12 +48,11 @@ Naming the server `suno` exposes tools under the `mcp__suno__*` prefix in most c
 
 Before invoking Suno MCP tools in a session:
 
-1. **Discover live tools**: Search for `audio-create`, `audio-wait`, and `account-usage` on any connected MCP server. Do not hardcode the `mcp__suno__` prefix — the user may have named the server differently.
-2. **Not found** → The server is not configured. Provide the client setup guide above and offer the manual `suno.com` fallback.
-3. **Authentication error** → Ask the user to re-authenticate via their client's MCP OAuth login flow (e.g., `/mcp` in Claude Code or `codex mcp login suno` in Codex).
-4. **Read the account once** with `account-usage`: capture `allowed_models`, `features`, `suno_account.credits_remaining`, `suno_account.download_credits_remaining`, `suno_account.visuals_credits_remaining`, and `suno_account.plan.name`.
-5. **Trust the live tool schema**: Send only arguments listed by the tool today. If a call fails for an unknown argument, drop that argument, inform the user, and retry once. **Exception**: never drop `dry_run` on a Visuals tool — doing so would spend credits unpriced.
-6. **Tool list refresh**: Sessions snapshot MCP tools at startup. Before assuming a newer Suno tool is missing, reconnect or restart the session.
+1. **Use known documented tool names directly**: Call high-frequency tools directly via `python3 scripts/suno-music.py --mcp-call <tool>` (use `--args-file <path>` for complex or multi-line lyrics JSON). Avoid dumping all tool schemas up front.
+2. **Check auth or refresh failures**: If `--mcp-status` reports missing/expired tokens without `refresh_token`, or `--mcp-call` returns an auth error after automatic refresh retry, ask the user to re-authenticate via `python3 scripts/suno-music.py --mcp-login` (or `--mcp-login --manual` + `--mcp-login-finish`) and offer the manual `suno.com` fallback.
+3. **Read the account once** with `python3 scripts/suno-music.py --mcp-call account-usage --json`: capture `allowed_models`, `features`, `suno_account.credits_remaining`, `suno_account.download_credits_remaining`, `suno_account.visuals_credits_remaining`, and `suno_account.plan.name`.
+4. **Trust the live tool schema on demand**: If a call fails for an unknown/changed argument or you need an unfamiliar tool, run `python3 scripts/suno-music.py --mcp-tools` (compact catalog) or `python3 scripts/suno-music.py --mcp-tools <tool_name>` (exact live `inputSchema`). If a call fails for an unknown argument, drop/adjust that argument per the live schema, inform the user, and retry once. **Exception**: never drop `dry_run` on a Visuals tool — doing so would spend credits unpriced.
+5. **Live server updates automatically**: Because `scripts/suno-music.py` speaks standard MCP Streamable HTTP directly to `https://api.suno.com/mcp`, new Suno tools and schema updates are immediately visible via `--mcp-tools` with no client restart or code change.
 
 ---
 

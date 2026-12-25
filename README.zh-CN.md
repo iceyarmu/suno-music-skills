@@ -4,13 +4,13 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 
-一套轻量、单一综合形态的 Suno AI 音乐创作与管理 Agent Skill（`suno-music`），兼容 **Antigravity / Gemini**、**Codex** 与 **Claude Code**，按需渐进加载参考文档。
+一套轻量、单一综合形态的 Suno AI 音乐创作与管理 Agent Skill（`suno-music`），兼容 **Orca Bot**、**Antigravity / Gemini**、**Codex** 与 **Claude Code**，**无需为每个客户端单独配置 MCP**，按需渐进加载参考文档。
 
 本项目将三部分能力有机融为一体（不引入重型本地 Python MCP、专辑状态库或 `.env` 凭据文件）：
 
 1. **Suno 精选核心创作知识与 387 个流派库**（[references/suno/](references/suno/README.md)、[references/workflows/](references/workflows/songwriting-and-review.md)、[references/genres/](references/genres/INDEX.md)）：覆盖 Suno v6.1/v6 提示词工程、模型选型、创意滑块、结构/人声/器乐标签、发音与同形异义词校验、艺人黑名单、100 条实战技巧以及 387 个流派参考指南。
-2. **官方远程 Suno MCP 工作流**（`https://api.suno.com/mcp`，工具 `mcp__suno__*`）：直接调用客户端已连接的官方 Suno MCP 完成查余额、原创/翻唱/口白/MIDI 生成、免费 `audio-listen` 听感自检、局部编辑、续写拼接、分轨拆分、音效、音色（Voices）、视觉视频（封面、歌词视频、MV）与 Workspace 管理；未连接时自动提供 `suno.com` 网页手动回退方案。
-3. **音乐下载与歌曲删除 CLI**（[scripts/suno-music.py](scripts/suno-music.py)）：统一承接音频下载（`--download`，支持 `--format mp3|m4a|wav` 默认下载 `mp3`，默认走不扣月度额度的 Studio 路由、默认拦截静默回退到计费非 Studio 路线、输出 `route` / `quota_consumed` / `downloaded_ids` 并进行本地完整性校验）以及官方 Suno MCP 缺失的 `--trash`（移入回收站）、`--restore`（还原）与 `--delete`（每批 20 首分片永久删除）能力；仅使用 Python 3.9+ 标准库，直接接收当前浏览器会话的 `--token` 或 `--cookie` / `--cookie-file`，不读写 `.env`。
+2. **CLI 内置通用 Suno MCP 客户端 + `~/.config/suno-tokens.txt` 共享认证**：[scripts/suno-music.py](scripts/suno-music.py) 内置纯标准库 MCP Streamable HTTP 客户端直连官方 `https://api.suno.com/mcp`，支持 RFC 9728 / RFC 8414 自动发现、OAuth 2.1 + PKCE + 动态客户端注册（`--mcp-login` / `--mcp-login-finish`）、多 Bot `flock` 并发安全自动续期、极简工具目录（`--mcp-tools`）、按需单工具 live schema 查询（`--mcp-tools <name>`）以及通用工具透传调用（`--mcp-call`）。一次登录，所有 Orca Bot / Codex / Claude Code / Antigravity 零配置共享。
+3. **音乐下载与歌曲删除 CLI**（[scripts/suno-music.py](scripts/suno-music.py)）：统一承接音频下载（`--download`，支持 `--format mp3|m4a|wav` 默认下载 `mp3`，默认走不扣月度额度的 Studio 路由、默认拦截静默回退到计费非 Studio 路线、输出 `route` / `quota_consumed` / `downloaded_ids` 并进行本地完整性校验）以及官方 Suno MCP 缺失的 `--trash`（移入回收站）、`--restore`（还原）与 `--delete`（每批 20 首分片永久删除）能力；仅使用 Python 3.9+ 标准库，自动读取 `~/.config/suno-cookie.txt` 或显式 `--token` / `--cookie` / `--cookie-file`，绝不读写 `.env`。
 
 ---
 
@@ -18,8 +18,8 @@
 
 当你要求 Agent 生成音乐且未另行指定其他流程（如“保留在云端”“只生成不删”“移入回收站”“下载 WAV/M4A”）时，`suno-music` 默认直接执行以下三步闭环：
 
-1. **生成音乐** — 完成作词与风格 Prompt 质检、确认歌曲积分消耗后，通过官方远程 Suno MCP（`audio-create` → `audio-wait`）生成歌曲并获取 `clip_id` 列表；
-2. **不扣额度下载 MP3 到本地** — 自动提取当前已登录 `suno.com` 浏览器会话的 Token/Cookie，执行 `scripts/suno-music.py --download <clip_ids...> --out ./downloads --json`（默认 `--format mp3`，走 Studio 路由 `GET /api/studio/clip/{id}/download?format=mp3`，**不扣减月度下载额度**，`quota_consumed: false`）。若账号无 `studio` 权限，脚本默认拦截并中止，Agent 会先停下来告知用户再决定是否传 `--force`；
+1. **生成音乐** — 完成作词与风格 Prompt 质检、通过 `scripts/suno-music.py --mcp-call account-usage --json` 确认余额与歌曲积分消耗后，直接用 `--mcp-call audio-create` → `--mcp-call audio-wait`（共享 `~/.config/suno-tokens.txt`）生成歌曲并获取 `clip_id` 列表；
+2. **不扣额度下载 MP3 到本地** — 自动读取 `~/.config/suno-cookie.txt`（或浏览器会话 Token/Cookie），执行 `scripts/suno-music.py --download <clip_ids...> --out ./downloads --json`（默认 `--format mp3`，走 Studio 路由 `GET /api/studio/clip/{id}/download?format=mp3`，**不扣减月度下载额度**，`quota_consumed: false`）。若账号无 `studio` 权限，脚本默认拦截并中止，Agent 会先停下来告知用户再决定是否传 `--force`；
 3. **永久删除云端副本** — 仅在确认本地 `.mp3` 已落盘且通过格式校验（`downloaded_ids`）后，复用同一会话凭据执行 `scripts/suno-music.py --delete <verified_ids...>` 永久清理本次新生成的云端副本，并汇报本地路径与已清理的 `clip_id`。任何下载或校验失败的歌曲**绝不**删除；用户既有曲库里的历史歌曲未经明确指令**严禁** `--trash` 或 `--delete`。
 
 ---
@@ -37,45 +37,40 @@
 │   │   ├── suno-prompting.md         # Style Box、模型选型、滑块与排错策略
 │   │   └── suno-mcp-workflow.md      # 官方远程 Suno MCP 调用流程与删除脚本分工
 │   └── genres/                       # INDEX.md + 387 个流派目录（共 512 篇文档）
-├── scripts/suno-music.py             # 纯标准库 CLI（--download / --trash / --restore / --delete）
+├── scripts/suno-music.py             # 纯标准库 CLI：内置 Suno MCP 客户端 + --download/--trash/--restore/--delete
 └── tests/test_suno_music.py          # 全离线单元测试（零线上请求）
 ```
 
 ---
 
-## 配置官方远程 Suno MCP（`https://api.suno.com/mcp`）
+## 零配置接入官方远程 Suno MCP（共享 `~/.config/suno-tokens.txt`）
 
-本仓库刻意**不在根目录添加 `.mcp.json`**，也不附带本地 Python MCP 服务。请直接在你的 AI 客户端中配置官方远程 HTTP MCP 服务并完成 Suno OAuth 登录：
+本仓库刻意**不在根目录添加 `.mcp.json`**，也无需在各个客户端里逐一配置 MCP 服务。[scripts/suno-music.py](scripts/suno-music.py) 内置标准 MCP Streamable HTTP 客户端（`https://api.suno.com/mcp`），通过 **`~/.config/suno-tokens.txt`**（`0600`）统一共享 OAuth 2.1 认证状态——一次登录，本机所有 **Orca Bot、Codex、Claude Code、Antigravity / Gemini** 即可开箱即用：
 
-### Antigravity / Gemini
-1. 在客户端 MCP 配置中添加名为 `suno` 的远程 HTTP MCP 服务，地址指向 `https://api.suno.com/mcp`：
-   ```json
-   {
-     "mcpServers": {
-       "suno": {
-         "url": "https://api.suno.com/mcp"
-       }
-     }
-   }
-   ```
-2. 按提示完成 Suno 账号 OAuth 授权登录。
-3. 开启新会话以加载实时的 `mcp__suno__*` 工具列表。
-
-### Codex
 ```bash
-codex mcp add suno --url https://api.suno.com/mcp
-codex mcp login suno
-codex mcp list
+# 1. 一次 OAuth 2.1 + PKCE 登录（原子写入 0600 权限的 ~/.config/suno-tokens.txt）
+python3 scripts/suno-music.py --mcp-login
+
+# 或跨设备/无头两步式登录：
+python3 scripts/suno-music.py --mcp-login --manual
+python3 scripts/suno-music.py --mcp-login-finish '<浏览器跳转后的回调地址>'
+
+# 2. 只读检查登录状态（绝不打印密钥值）
+python3 scripts/suno-music.py --mcp-status
+
+# 3. 直接调用官方 Suno MCP 工具（临期/401 时基于 flock 并发安全自动静默续期）
+python3 scripts/suno-music.py --mcp-call account-usage --json
+python3 scripts/suno-music.py --mcp-call audio-create --args-file /tmp/song.json --json
+
+# 4. 按需查看 live 工具与参数定义（极省 Token）
+python3 scripts/suno-music.py --mcp-tools                  # 极简单行工具目录
+python3 scripts/suno-music.py --mcp-tools audio-create     # 仅展开指定工具完整 live inputSchema
+
+# 5. 退出登录（清理本地令牌文件；加 --revoke 同时向服务端撤销令牌）
+python3 scripts/suno-music.py --mcp-logout
 ```
 
-### Claude Code
-```bash
-claude mcp add --transport http suno https://api.suno.com/mcp
-# 可选：加上 --scope user 让所有项目共享该服务
-```
-然后在 Claude Code 会话中运行 `/mcp` 并完成 Suno 账号登录。
-
-其他 MCP 客户端可参考 Suno 官方[连接指南](https://help.suno.com/en/articles/14551425)。完整参数映射与实测积分消耗见 [references/suno/mcp-api-mapping.md](references/suno/mcp-api-mapping.md)。
+完整参数映射、实测积分消耗与可选的客户端原生 MCP 配置方式见 [references/suno/mcp-api-mapping.md](references/suno/mcp-api-mapping.md)。
 
 ---
 
@@ -160,6 +155,16 @@ python3 scripts/suno-music.py --delete <clip_id_1> <clip_id_2> --dry-run --json
 
 | 参数 | 用法 |
 | --- | --- |
+| `--mcp-login` | 通过 OAuth 2.1 + PKCE + DCR 登录官方 Suno MCP 并原子保存 `~/.config/suno-tokens.txt`（`0600`） |
+| `--mcp-login-finish CALLBACK_URL` | 粘贴浏览器跳转后的回调 URL 完成待定 OAuth 登录 |
+| `--mcp-status` | 只读检查 `~/.config/suno-tokens.txt`（过期时间、scopes、MCP 地址；绝不输出密钥） |
+| `--mcp-logout` | 清理本地 `~/.config/suno-tokens.txt` 与 pending 状态（加 `--revoke` 先向服务端撤销） |
+| `--mcp-tools [TOOL_NAME ...]` | 不带参数输出极简单行目录；带工具名仅展开指定工具完整 live `description` + `inputSchema` |
+| `--mcp-call TOOL_NAME` | 透传调用指定 Suno MCP 工具（配合 `--args-json` 或 `--args-file`） |
+| `--token-file PATH` | 覆盖 MCP OAuth 令牌文件路径（默认：`~/.config/suno-tokens.txt`） |
+| `--mcp-url URL` | 覆盖 Suno MCP 服务地址（默认：`https://api.suno.com/mcp`） |
+| `--manual` / `--no-browser` / `--port` / `--login-timeout` | 控制 `--mcp-login` 两步手动模式、是否弹浏览器、本地监听端口与等待超时 |
+| `--args-json JSON` / `--args-file PATH` | `--mcp-call` 的 JSON 对象参数（两者互斥，省略默认 `{}`） |
 | `--download CLIP_ID [CLIP_ID ...]` | 下载一首或多首歌曲（默认格式 `mp3`，支持 `mp3`、`m4a`、`wav`） |
 | `--trash CLIP_ID [CLIP_ID ...]` | 将一首或多首歌曲移入回收站（`POST /api/gen/trash`，`trash: true`） |
 | `--restore CLIP_ID [CLIP_ID ...]` | 从回收站还原一首或多首歌曲（`POST /api/gen/trash`，`trash: false`） |

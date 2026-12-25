@@ -1,13 +1,13 @@
 # Official Remote Suno MCP Workflow
 
-Operational workflow for Suno's default 3-step music-generation pipeline (**Generate via official remote MCP → Zero-quota local MP3 download → Permanent cloud cleanup of verified new clips**), plus optional cloud auditioning, checks, edits, extensions, SFX, Voices, Visuals, workspaces, manual fallback, and tiered CLI deletion boundaries.
+Operational workflow for Suno's default 3-step music-generation pipeline (**Generate via `scripts/suno-music.py --mcp-call` + shared `~/.config/suno-tokens.txt` → Zero-quota local MP3 download → Permanent cloud cleanup of verified new clips**), plus optional cloud auditioning, checks, edits, extensions, SFX, Voices, Visuals, workspaces, manual fallback, and tiered CLI deletion boundaries.
 
 > **Reference docs**:
 > - [../suno/mcp-api-mapping.md](../suno/mcp-api-mapping.md) — Exact parameter mapping, measured credit costs, and tool quirks
 > - [../suno/workspace-management.md](../suno/workspace-management.md) — Workspace organization
 > - [songwriting-and-review.md](songwriting-and-review.md) — Pre-generation quality checklist
 > - [suno-prompting.md](suno-prompting.md) — Style Box, model, and slider setup
-> - [../../scripts/suno-music.py](../../scripts/suno-music.py) — CLI for `--download` (`mp3` default, `m4a`, lossless `wav`), `--trash`, `--restore`, and `--delete`
+> - [../../scripts/suno-music.py](../../scripts/suno-music.py) — Unified CLI for MCP (`--mcp-login`, `--mcp-status`, `--mcp-tools`, `--mcp-call`) plus `--download` (`mp3` default, `m4a`, lossless `wav`), `--trash`, `--restore`, and `--delete`
 
 ---
 
@@ -15,12 +15,13 @@ Operational workflow for Suno's default 3-step music-generation pipeline (**Gene
 
 Before any Suno MCP action:
 
-1. **Discover live tools**: Locate `account-usage`, `audio-create`, `audio-wait` (and any task-specific tool) on the connected Suno MCP server. Do not assume the prefix is always `mcp__suno__`; match tool names on whichever server serves `api.suno.com/mcp`.
-2. **Check account once**: Call `account-usage` to read `allowed_models`, `features`, `suno_account.plan.name`, and all three balances:
+1. **Use the built-in CLI MCP client directly (zero per-client MCP config)**: Call Suno MCP tools via `python3 scripts/suno-music.py --mcp-call <tool> --args-json '<json>' --json` (or `--args-file <path>` for complex/multi-line lyrics payloads). Shared OAuth 2.1 tokens in `~/.config/suno-tokens.txt` (`0600`) auto-refresh safely across concurrent Bots via `flock`.
+2. **Keep tool discovery lean**: Call known high-frequency tools directly using [../suno/mcp-api-mapping.md](../suno/mcp-api-mapping.md). Only run `--mcp-tools` (compact 1-line catalog) or `--mcp-tools <tool_name>` (targeted live schema) when exploring a new tool or debugging an argument error.
+3. **Check account once**: Run `python3 scripts/suno-music.py --mcp-call account-usage --json` to read `allowed_models`, `features`, `suno_account.plan.name`, and all three balances:
    - `credits_remaining` (song credits)
    - `download_credits_remaining` (download credits)
    - `visuals_credits_remaining` (Visuals credits)
-3. **Follow live schemas**: Only send arguments present in the live tool definition.
+   If unauthenticated, check `--mcp-status` and ask the user to complete `--mcp-login` (or `--mcp-login --manual` + `--mcp-login-finish`).
 4. **Never spend credits without explicit approval**: State the exact action, settings (especially `Max Mode` 2× cost or Visuals `dry_run` quote), estimated cost, and remaining balance — then wait for an explicit "yes". Silence is never approval.
 5. **Never decide for the user**: Do not pick the final keeper, mark a song final, dislike rejected takes, or publish (`visibility: "public"`) unless explicitly asked.
 6. **Always use idempotency keys**: Generate a unique `idempotency_key` before every paid write call and reuse the exact same key only on a single timeout retry.
@@ -40,12 +41,12 @@ Show a concise summary before calling any create tool:
 
 ### Step C — Submit, Poll, Report
 1. Optionally create/find a workspace first (free: `workspaces-create` or `workspaces-list`) and pass `workspace_id` (only needed if the user asks to keep clips in the cloud).
-2. Call the creation tool with an `idempotency_key`.
+2. Write the creation payload (including a unique `idempotency_key`) to a temp JSON file and call via `python3 scripts/suno-music.py --mcp-call audio-create --args-file /tmp/suno_create.json --json` (or `audio-covers-create` / `speech-create`).
    - `402` (out of credits) → call `account-upgrade`, share the link, stop.
    - `403` (plan/feature restriction) → name the missing feature and offer to retry without optional flags or fall back to `suno.com`.
    - `400` (content check) → quote Suno's message verbatim and stop.
-3. Poll `audio-wait(ids: clip_ids, until: "complete")` repeatedly until complete (returns every ~50s; songs usually finish in 1–3 minutes) and collect the generated `clip_id` list.
-4. Call `account-usage` again to record exact credits spent (`before − after`).
+3. Poll `python3 scripts/suno-music.py --mcp-call audio-wait --args-json '{"ids":[...],"until":"complete"}' --json` repeatedly until complete (returns every ~50s; songs usually finish in 1–3 minutes) and collect the generated `clip_id` list.
+4. Call `python3 scripts/suno-music.py --mcp-call account-usage --json` again to record exact credits spent (`before − after`).
 
 ### Step D — Default Post-Generation Pipeline (Zero-Quota MP3 Download → Permanent Cloud Delete)
 Unless the user explicitly asked to keep the generated songs in the cloud, audition in the browser first, move them to Trash, or download WAV/M4A instead, immediately complete the local-delivery closed loop:
@@ -187,8 +188,8 @@ python3 scripts/suno-music.py --download <clip_id_1> --format m4a --out ./downlo
 
 ## 10. Manual Web Fallback (When MCP Is Unavailable)
 
-If Suno MCP is not configured, unauthenticated, or missing a needed feature (such as Custom Models):
-1. Provide the client setup guide from [../suno/mcp-api-mapping.md](../suno/mcp-api-mapping.md) § Setup.
+If `~/.config/suno-tokens.txt` is unauthenticated and the user cannot complete `--mcp-login` right now, or the track needs a web-only feature (such as Custom Models):
+1. Provide the `--mcp-login` setup guide from [../suno/mcp-api-mapping.md](../suno/mcp-api-mapping.md) § Setup.
 2. Output a clean, copy-paste-ready generation sheet: **Title**, **Style Box**, **Exclude Styles**, **Lyrics Box**, and **Generation Settings** for `suno.com` (Custom / Advanced Mode).
 
 ---
